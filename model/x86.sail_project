@@ -64,4 +64,5 @@ decode {
     insn_evex_dispatch.sail,
     insn_dispatch.sail,
     fetch_execute.sail,
+    mp.sail,
 }

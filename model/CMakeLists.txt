@@ -46,6 +46,8 @@ add_custom_command(
         --c-include x86-platform-impl.h
         --c-preserve step
         --c-preserve run
+        --c-preserve x86_init_signal
+        --c-preserve x86_startup_ipi
         --c-preserve enable_features_v1
         --c-preserve enable_features_v2
         --c-preserve enable_features_v3

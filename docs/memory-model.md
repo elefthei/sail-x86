@@ -40,6 +40,39 @@ in three places:
   - instruction fetches and implicit accesses are one event per page.
 - **Fences.** `MFENCE`, `LFENCE` and `SFENCE` emit
   `sail_barrier({kind = Barrier_MFENCE | Barrier_LFENCE | Barrier_SFENCE})`.
+- **Processor-initiated locked updates.** Some updates are atomic
+  read-modify-writes that OR the flag into the entry's current value
+  (`phys_set_bits_locked`), with both accesses marked locked (SDM Vol.3A
+  §10.1.2.1). A concurrent change by another processor is therefore never
+  lost. This covers:
+  - the accessed and dirty flags in paging-structure entries;
+  - the accessed flag of segment descriptors;
+  - the TSS busy flag set by `LTR`.
+
+### Multiprocessor signals (`model/mp.sail`)
+
+A multiprocessor platform runs one model per logical processor. Fixed and
+NMI IPIs arrive through `__check_pending_irq`, like any other external
+interrupt. INIT and startup IPIs have their own entry points, which the
+platform calls between instructions:
+
+- **`x86_init_signal() -> bool`** applies the INIT state from SDM Vol.3A
+  Table 12-1.
+  - It resets the general-purpose, segment, control, debug and
+    descriptor-table registers.
+  - It keeps the x87, SSE, AVX and AVX-512 state, MXCSR, XCR0 and the
+    MSRs, and flushes the TLB.
+  - The BSP (`IA32_APIC_BASE.BSP`) restarts at the reset vector. An AP
+    enters `SysWaitForSIPI`, in which `step()` executes nothing.
+  - It returns false when INIT is blocked (in SMM or VMX root operation),
+    so the platform keeps the signal pending.
+  - In VMX non-root operation it causes an INIT-signal VM exit instead.
+- **`x86_startup_ipi(vector) -> bool`** starts a processor that is in
+  wait-for-SIPI state in real mode, at CS:IP = VV00:0000 (physical address
+  0VV000h). Any other processor ignores it and the function returns false.
+  A VMX guest in the wait-for-SIPI activity state takes a SIPI VM exit
+  instead. VM entry accepts that activity state, and `IA32_VMX_MISC`
+  advertises it.
 
 The C++ emulators are built with `X86_EMULATOR_MEMORY`. That build
 implements the events directly through `__read_mem`, `__write_mem` and
@@ -121,13 +154,17 @@ The harness has these restrictions:
 
 ## Limitations
 
-- A/D-bit updates in page walks are not issued as locked
-  read-modify-writes, and the descriptor busy-bit update is a plain
-  implicit write.
 - Memory types are not modeled: no WC, UC or non-temporal semantics. As a
   result, `SFENCE` and `LFENCE` order nothing beyond what TSO already
   orders.
 - Split-lock detection is not modeled.
-- The system emulator is single-CPU: there is no SMP, APIC IPIs or AP
-  startup.
+- The system emulator is still single-CPU. The model side of SMP is in
+  place (`mp.sail` and locked processor updates). The platform still
+  needs:
+  - per-CPU local APICs with IPI routing;
+  - a shared device model;
+  - CPU-count reporting through `fw_cfg`;
+  - a scheduler.
+- NMIs are delivered as vector 2 through `__check_pending_irq`, so IF
+  masks them, and NMI blocking is not modeled.
 - In the user-mode emulator, signals are still stubs.

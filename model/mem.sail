@@ -343,14 +343,13 @@ function load_vm86_segment(idx, selector) = {
 
 // SDM Vol.3A 3.4.5.1: every load of a code/data selector sets A in
 // its descriptor. This is an implicit supervisor write, subject to WP;
-// do it before committing the visible selector or hidden cache.
+// do it before committing the visible selector or hidden cache.  It is a
+// locked read-modify-write of the access byte (§10.1.2.1).
 val access_segment_descriptor : (word, SegDescCache) -> SegDescCache
 function access_segment_descriptor(selector, desc) = {
   if selector[15..2] != zeros() & desc.seg_s == 0b1 & desc.seg_type[0] == 0b0 then {
-    let addr = descriptor_address(selector) + 5;
-    let access_byte : byte = read_mem_implicit(addr);
-    let paddr = translate_addr(addr, PT_ImplicitWrite);
-    phys_write(paddr, access_byte | 0x01);
+    let paddr = translate_addr(descriptor_address(selector) + 5, PT_ImplicitWrite);
+    phys_set_bits_locked(acc_implicit, paddr, 0x01);
     {desc with seg_type = desc.seg_type | 0x1}
   } else desc
 }

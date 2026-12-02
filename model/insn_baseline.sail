@@ -982,8 +982,10 @@ function dispatch_2byte_gpr(op, pfx) = {
           let limit : dword = if desc_hi[23] == 0b1 then zero_extend(raw_limit) @ 0xFFF
                               else zero_extend(raw_limit);
           // TSSsegmentDescriptor(busy) := 1: type bit 1 of the descriptor in
-          // memory, then the task register itself.
-          write_mem_linear(desc_addr + 4, desc_hi | 0x00000200);
+          // memory, with a locked read-modify-write of its type byte
+          // (SDM Vol.3A §10.1.2.1), then the task register itself.
+          phys_set_bits_locked(acc_implicit,
+                               translate_addr(desc_addr + 5, PT_ImplicitWrite), 0x02);
           TR = sel;
           TR_base = base;
           TR_limit = limit;
@@ -1695,7 +1697,7 @@ function dispatch_2byte_gpr(op, pfx) = {
         0x00000482 => 0xFFF9FFFE0401E172, // VMX_PROCBASED_CTLS
         0x00000483 => 0x003FFFFF00036DFF, // VMX_EXIT_CTLS
         0x00000484 => 0x0000F3FF000011FF, // VMX_ENTRY_CTLS
-        0x00000485 => 0x0000000000000020, // VMX_MISC
+        0x00000485 => 0x0000000000000120, // VMX_MISC: LMA store, wait-for-SIPI activity state
         0x00000486 => 0x0000000080000021, // VMX_CR0_FIXED0: PE+NE+PG must be 1
         0x00000487 => 0x00000000FFFFFFFF, // VMX_CR0_FIXED1: all allowed
         0x00000488 => 0x0000000000002000, // VMX_CR4_FIXED0: VMXE must be 1

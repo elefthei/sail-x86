@@ -53,6 +53,9 @@ function insn_breakpoint_matches(lin, enabled) = {
 // Sets fault_pending/fault_vector/fault_error_code on exception.
 val step : unit -> unit
 function step() = {
+  // A processor in the wait-for-SIPI state executes nothing (SDM Vol.3A
+  // §10.4); it leaves the state only through x86_startup_ipi.
+  if system_state == SysWaitForSIPI then return ();
   fault_pending = false;
   event_delivered = false;
   locked_insn = false;

@@ -1044,6 +1044,12 @@ All 132/213/231 forms, scalar and packed, float32 and float64:
 ### 8.2 Alignment and Atomicity
 - [x] Atomicity guarantees (naturally-aligned loads/stores, CMPXCHG16B alignment) — accesses are split at their atomicity boundaries (mem.sail); split-lock detection not modeled
 
+### 8.3 Multiprocessor Support
+- [x] Processor-initiated locked updates (paging A/D flags, descriptor accessed flag, TSS busy flag) — locked read-modify-writes (phys_set_bits_locked)
+- [x] INIT (Table 12-1 state, BSP to reset vector, AP to wait-for-SIPI; blocked in SMM/VMX root; VM exit in non-root) — mp.sail x86_init_signal
+- [x] Startup IPI (wait-for-SIPI → real mode at VV000h; SIPI VM exit; VMX wait-for-SIPI activity state) — mp.sail x86_startup_ipi
+- [ ] System emulator SMP platform (per-CPU APICs, IPI routing, scheduler) — see docs/memory-model.md
+
 ---
 
 ## Part 9: Instruction-Specific Behavioral Details

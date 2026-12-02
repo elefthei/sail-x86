@@ -147,6 +147,19 @@ function phys_write_acc(n, acc, addr, data) = {
   else mem_write_event(n, acc, pa, data)
 }
 
+// Set flag bits in a paging-structure entry or descriptor: a locked
+// read-modify-write that ORs `bits` into the current value.  The processor
+// updates the accessed and dirty flags of paging-structure entries, the
+// accessed flag of segment descriptors and the busy flag of TSS
+// descriptors with locked operations (SDM Vol.3A §10.1.2.1, §4.8), so an
+// update by another processor between the read and the write is not lost.
+val phys_set_bits_locked : forall 'n, 'n > 0. (x86_mem_acc, qword, bits('n)) -> unit
+function phys_set_bits_locked(acc, addr, bits) = {
+  let lacc = { acc with locked = true };
+  let old : bits('n) = phys_read_acc(lacc, addr);
+  phys_write_acc(lacc, addr, old | bits)
+}
+
 val phys_read : forall 'n, 'n > 0. (implicit('n), qword) -> bits('n)
 function phys_read(n, addr) = phys_read_acc(n, acc_implicit, addr)
 
@@ -205,22 +218,21 @@ function check_pte_permissions(pte, access) = {
     true
 }
 
+// The accessed flag, and for a write the dirty flag, that a leaf entry
+// still needs.
+val ad_bits_to_set : forall 'n, 'n >= 7. (bits('n), PTAccess) -> bits('n)
+function ad_bits_to_set(pte, access) = {
+  var set : bits('n) = zeros();
+  if pte[5] == 0b0 then set[5] = 0b1;
+  if (access == PT_Write | access == PT_ImplicitWrite) & pte[6] == 0b0 then set[6] = 0b1;
+  set
+}
+
 // Update Accessed and Dirty bits in the PTE if needed.
 val update_accessed_dirty : (qword, qword, PTAccess) -> unit
 function update_accessed_dirty(pte_addr, pte, access) = {
-  var new_pte = pte;
-  var changed : bool = false;
-  // Set Accessed bit if not already set
-  if pte[5] == 0b0 then {
-    new_pte[5] = 0b1;
-    changed = true
-  };
-  // Set Dirty bit for writes if not already set
-  if (access == PT_Write | access == PT_ImplicitWrite) & pte[6] == 0b0 then {
-    new_pte[6] = 0b1;
-    changed = true
-  };
-  if changed then phys_write_acc(acc_ttw, pte_addr, new_pte)
+  let set = ad_bits_to_set(pte, access);
+  if set != zeros() then phys_set_bits_locked(acc_ttw, pte_addr, set)
 }
 
 // Page table walk.
@@ -290,7 +302,7 @@ function pt_walk(linear, access, table_base, level) = {
     // 9. Non-leaf: recurse to next level
     let next_base : qword = pte & 0x000FFFFFFFFFF000;
     // Update Accessed bit on non-leaf entries too
-    if pte[5] == 0b0 then phys_write_acc(acc_ttw, pte_addr, pte | 0x0000000000000020);
+    if pte[5] == 0b0 then phys_set_bits_locked(acc_ttw, pte_addr, 0x0000000000000020);
     pt_walk(linear, access, next_base, level - 1)
   } else {
     // level 0 non-leaf = impossible (always leaf)
@@ -339,13 +351,8 @@ function pt_walk_32(linear, access) = {
   // 4MB page (CR4.PSE=1 and PDE.PS=1)
   if CR4[4] == 0b1 & pde[7] == 0b1 then {
     // Update A/D bits
-    var new_pde = pde;
-    var changed : bool = false;
-    if pde[5] == 0b0 then { new_pde[5] = 0b1; changed = true };
-    if (access == PT_Write | access == PT_ImplicitWrite) & pde[6] == 0b0 then {
-      new_pde[6] = 0b1; changed = true
-    };
-    if changed then phys_write_acc(acc_ttw, pde_addr, new_pde);
+    let set = ad_bits_to_set(pde, access);
+    if set != zeros() then phys_set_bits_locked(acc_ttw, pde_addr, set);
     // Physical address: PDE[31:22] @ linear[21:0]
     let ppn : dword = pde & 0xFFC00000;
     zero_extend(ppn | zero_extend(linear[21..0]))
@@ -375,14 +382,9 @@ function pt_walk_32(linear, access) = {
     };
 
     // Update A/D bits on PDE and PTE
-    if pde[5] == 0b0 then phys_write_acc(acc_ttw, pde_addr, pde | 0x00000020);
-    var new_pte = pte;
-    var pte_changed : bool = false;
-    if pte[5] == 0b0 then { new_pte[5] = 0b1; pte_changed = true };
-    if (access == PT_Write | access == PT_ImplicitWrite) & pte[6] == 0b0 then {
-      new_pte[6] = 0b1; pte_changed = true
-    };
-    if pte_changed then phys_write_acc(acc_ttw, pte_addr, new_pte);
+    if pde[5] == 0b0 then phys_set_bits_locked(acc_ttw, pde_addr, 0x00000020);
+    let set = ad_bits_to_set(pte, access);
+    if set != zeros() then phys_set_bits_locked(acc_ttw, pte_addr, set);
 
     // Physical address: PTE[31:12] @ linear[11:0]
     zero_extend((pte & 0xFFFFF000) | zero_extend(linear[11..0]))
@@ -450,7 +452,7 @@ function pt_walk_pae(linear, access) = {
     };
 
     // Update A/D on PDE and PTE
-    if pde[5] == 0b0 then phys_write_acc(acc_ttw, pde_addr, pde | 0x0000000000000020);
+    if pde[5] == 0b0 then phys_set_bits_locked(acc_ttw, pde_addr, 0x0000000000000020);
     update_accessed_dirty(pte_addr, pte, access);
 
     let ppn : qword = pte & 0x000FFFFFFFFFF000;
