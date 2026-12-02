@@ -55,6 +55,7 @@ val step : unit -> unit
 function step() = {
   fault_pending = false;
   event_delivered = false;
+  locked_insn = false;
   rep_trap_rf = false;
   // Data breakpoints hit by a MOV SS/POP SS are delivered after the
   // following instruction (SDM Vol.3B §20.3.1.2), so they survive one step.
@@ -159,6 +160,8 @@ function step() = {
       false
     } catch {
       Fault(vec, err) => {
+        // The delivery of the fault is not part of a locked access.
+        locked_insn = false;
         GPR[RSP] = saved_rsp;
         write_rflags(saved_rflags);
         VIF = saved_rflags[19];
@@ -198,10 +201,12 @@ function step() = {
       // VMX: VM exit from VMX non-root operation.
       // Save guest state, load host state, record exit info.
       VMExit(reason, qual) => {
+        locked_insn = false;
         complete_vm_exit(reason, qual);
         return ()
       },
     };
+  locked_insn = false;
 
   // Advance RIP unless we faulted or halted.
   // Control-flow instructions set next_rip to the branch target;

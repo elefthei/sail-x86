@@ -563,7 +563,7 @@ function exec_movdir64b(pfx) = {
   if ~(has_movdir64b) then raise_UD();
   let (reg, src) = fetch_modrm(pfx);
   let data : zmmword = rm_mem(src);
-  phys_write(es_dest64_paddr(pfx, reg, false), data)
+  phys_write_acc(acc_data(), es_dest64_paddr(pfx, reg, false), data)
 }
 
 // ENQCMD r, m512 (F2 0F 38 F8 /r) and ENQCMDS r, m512 (F3 0F 38 F8 /r),
@@ -1863,7 +1863,7 @@ function dispatch_2byte_gpr(op, pfx) = {
           },
           RM_reg(_) => {
             // /5 mod=11: LFENCE
-            ()
+            mem_barrier(Barrier_LFENCE)
           },
         },
 
@@ -1884,7 +1884,7 @@ function dispatch_2byte_gpr(op, pfx) = {
           },
           RM_reg(r) => match get_mandatory_prefix(pfx) {
             // MFENCE
-            MP_NONE => (),
+            MP_NONE => mem_barrier(Barrier_MFENCE),
             // TPAUSE r32, <edx>, <eax>
             MP_66   => exec_tpause_umwait(r, false),
             // UMWAIT r32, <edx>, <eax>
@@ -1897,7 +1897,7 @@ function dispatch_2byte_gpr(op, pfx) = {
         // /7: CLFLUSH (NP, mem) / CLFLUSHOPT (66, mem) / SFENCE (reg)
         7 => match dest {
           RM_mem(m) => cache_line_access(m),
-          RM_reg(_) => (),
+          RM_reg(_) => mem_barrier(Barrier_SFENCE),
         },
       }
     },
