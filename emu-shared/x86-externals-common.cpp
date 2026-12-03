@@ -171,7 +171,7 @@ static inline u64 f64_daz_bits(u64 a, u32 mxcsr) {
 // host under the guest's RC/DAZ/FTZ with all exceptions masked; the
 // remaining operations compute the flags in software.
 
-enum : u32 { FP_IE = 0x01, FP_DE = 0x02, FP_ZE = 0x04, FP_OE = 0x08, FP_UE = 0x10, FP_PE = 0x20 };
+constexpr u32 FP_IE = 0x01, FP_DE = 0x02, FP_ZE = 0x04, FP_OE = 0x08, FP_UE = 0x10, FP_PE = 0x20;
 
 struct FpFormat {
   int bits;      // total width
@@ -240,17 +240,6 @@ static u32 fp_rounding_flags(long double d, bool d_exact, long double r,
   }
   if (inexact) flags |= FP_PE;
   return flags;
-}
-
-// Flags for a result r_bits (format f) of an arithmetic operation whose
-// operands are in[] and whose value is d (see fp_rounding_flags).  A NaN
-// value without a NaN operand is an invalid operation.
-static u32 fp_arith_flags(std::initializer_list<u64> in, long double d, bool d_exact,
-                          long double r, const FpFormat &f, u32 guest) {
-  u32 flags = 0;
-  if (fp_operand_flags(in, f, guest, &flags)) return flags;
-  if (std::isnan(d)) return flags | FP_IE;
-  return flags | fp_rounding_flags(d, d_exact, r, f, guest);
 }
 
 static inline long double fmt_to_ld(u64 x, const FpFormat &f) {
@@ -2648,6 +2637,11 @@ u64 Model::z__f32_to_f16(u64 a) {
   float f; memcpy(&f, &a, 4);
   SYNC_MXCSR_RC();
   _Float16 h = (_Float16)f; u16 r; memcpy(&r, &h, 2); return r;
+}
+
+u64 Model::z__vcvtps2ph_flags(u64 a, u64 rc) {
+  u32 guest = (GUEST_MXCSR & ~0xE000u) | (u32)(rc & 3) << 13;
+  return fp_convert_flags(a, FMT32, FMT16, guest);
 }
 
 u64 Model::z__f64_to_f16(u64 a) {

@@ -237,6 +237,9 @@ val __f16_fnmsub : (word, word, word) -> word
 // FP16 conversions
 val __f16_to_f32 : word -> dword
 val __f32_to_f16 : dword -> word
+// The exceptions VCVTPS2PH raises converting f32 a with rounding control rc
+// (MXCSR bits 5:0 layout); it ignores MXCSR.FTZ.
+val __vcvtps2ph_flags : (dword, bits(2)) -> bits(6)
 val __f16_to_f64 : word -> qword
 val __f64_to_f16 : qword -> word
 val __f16_to_int32 : word -> dword

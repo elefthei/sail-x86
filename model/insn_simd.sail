@@ -486,8 +486,11 @@ val avx_vcvtps2ph : forall 'n, 'n in {128, 256, 512}. (bits('n), bits(2)) -> bit
 function avx_vcvtps2ph(src, rc) = {
   var r : bits(div('n, 2)) = zeros();
   foreach (i from 0 to ('n / 32 - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 16;
-    r[(lo + 15)..lo] = fp32_to_fp16(velem(32, src, i), rc);
+    let a = velem(32, src, i);
+    simd_fp_raise(__vcvtps2ph_flags(a, rc));
+    r[(lo + 15)..lo] = fp32_to_fp16(a, rc);
   };
   r
 }

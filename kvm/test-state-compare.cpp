@@ -97,8 +97,7 @@ int main() {
   changed.rflags ^= FL_DF;
   expect(!original.compare(changed, FL_NONE), "DIV still preserves DF");
 
-  // MXCSR is compared in every test, except the exception flags that the
-  // model's floating-point externs do not produce.
+  // MXCSR is compared in every test, the exception flags included.
   for (int bit = 6; bit < 32; bit++) {
     changed = original;
     changed.mxcsr ^= 1u << bit;
@@ -106,7 +105,7 @@ int main() {
   }
   changed = original;
   changed.mxcsr ^= 0x3F;
-  expect(original.compare(changed), "MXCSR exception flags");
+  expect(!original.compare(changed), "MXCSR exception flags");
 
   // x87: the control word, TOP, the tags, and the valid registers.
   changed = original;
