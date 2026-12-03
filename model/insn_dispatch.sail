@@ -2146,7 +2146,9 @@ function decode_execute() = {
       // Address size selects CX (16), ECX (32), or RCX (64).
       227 => {
         let rel : qword = sign_extend(fetch(1));
-        let count_reg = v(get_address_size(pfx), RCX);
+        // Bound first: the Lean backend cannot infer a size computed inline.
+        let asz = get_address_size(pfx);
+        let count_reg = v(asz, RCX);
         if count_reg == zeros() then {
           let os = opsize_forced64(pfx);
           next_rip = Some(zero_extend((decode_pos + rel)[(os - 1) .. 0]))
