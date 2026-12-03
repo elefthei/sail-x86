@@ -6,14 +6,14 @@
 
 // Raise #DB reporting the given DR6 status bits: the processor clears B0-B3
 // and sets what it reports, never clearing the rest (SDM Vol.3B §20.2.3).
-// The B0-B3 in `open` are undefined.  With an IDT the exception is
+// The B0-B3 in `open_bps` are undefined.  With an IDT the exception is
 // delivered with RIP as the return address: already advanced past the
 // instruction for a trap (single step), still at the instruction for a
 // fault (instruction breakpoint).  Without an IDT it is reported like any
 // fault, with that RIP.
 val raise_debug_exception : (qword, bits(4)) -> unit
-function raise_debug_exception(status, open) = {
-  DR6 = (DR6 & 0xFFFFFFFFFFFFFFF0) | status | zero_extend((undefined : bits(4)) & open);
+function raise_debug_exception(status, open_bps) = {
+  DR6 = (DR6 & 0xFFFFFFFFFFFFFFF0) | status | zero_extend((undefined : bits(4)) & open_bps);
   if system_mode then {
     try {
       deliver_exception(EXN_DB, 0x00000000, EV_Exception)
@@ -257,7 +257,7 @@ function step() = {
   if ~(faulted) & system_state == SysRunning & ss_shadow != 2 then {
     let bs : qword = if tf_at_start & ~(event_delivered) then 0x0000000000004000 else zeros();
     let status : qword = bs | zero_extend(pending_dbp);
-    let open : bits(4) = (if bs != zeros() then 0xF else open_dbp) & ~(pending_dbp);
+    let open_bps : bits(4) = (if bs != zeros() then 0xF else open_dbp) & ~(pending_dbp);
     if status != zeros() then {
       // RF in the image of a trap after a non-final iteration of a repeated
       // string instruction is undefined.  The SDM pushes 1: "For any
@@ -268,7 +268,7 @@ function step() = {
       // the processor clears RFLAGS.RF to 0 in the rFLAGS image" (Vol.2
       // §8.2.2 p.250).
       if rep_trap_rf then RF = undefined;
-      raise_debug_exception(status, open)
+      raise_debug_exception(status, open_bps)
     }
   };
 

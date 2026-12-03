@@ -264,7 +264,7 @@ enum RepPrefix = { REP_none, REP_rep, REP_repe, REP_repne }
 enum StringOp = { STR_movs, STR_stos, STR_lods, STR_cmps, STR_scas, STR_ins, STR_outs }
 
 val exec_rep : (RepPrefix, StringOp, operand_size, address_size, Prefixes) -> unit
-function exec_rep(prefix, op, os, asz, pfx) = {
+function exec_rep(rep, op, os, asz, pfx) = {
   while v(asz, RCX) != zeros() do {
     match op {
       STR_movs => exec_movs(os, asz, pfx),
@@ -276,8 +276,8 @@ function exec_rep(prefix, op, os, asz, pfx) = {
       STR_outs => exec_outs(os, asz, pfx),
     };
     v(RCX) = v(asz, RCX) - 1;
-    if prefix == REP_repe  & ZF == 0b0 then return ();
-    if prefix == REP_repne & ZF == 0b1 then return ();
+    if rep == REP_repe  & ZF == 0b0 then return ();
+    if rep == REP_repne & ZF == 0b1 then return ();
     // A data breakpoint hit by this iteration, or single-step, is reported
     // after the iteration: the instruction resumes for the remaining count
     // (RIP back at its first byte; SDM Vol.3B §20.3.1.1, §20.3.1.2).  A
