@@ -495,6 +495,49 @@ function encode_seg_access(seg) = {
   | (zero_extend(SegCache[seg].seg_g) << 15)
 }
 
+// The MSR-store loop of complete_vm_exit, in a function of its own: Lean
+// 4.32's `do` elaborator fails on it inline.
+val vm_exit_msr_store : unit -> unit
+function vm_exit_msr_store() = {
+  var msr_off : qword = zeros();
+  var msr_rem : dword = vmcs.exit_msr_store_count;
+  while unsigned(msr_rem) > 0 do {
+    let entry_addr : qword = vmcs.exit_msr_store_addr + msr_off;
+    let msr_idx : dword = phys_read(entry_addr);
+    let msr_val : qword = match msr_idx {
+      0xC0000080 => EFER,
+      0xC0000100 => SegCache[FS].seg_base,
+      0xC0000101 => SegCache[GS].seg_base,
+      0xC0000102 => KERNEL_GS_BASE,
+      _ => __rdmsr(msr_idx),
+    };
+    phys_write(64, entry_addr + 8, msr_val);
+    msr_off = msr_off + 16;
+    msr_rem = msr_rem - 1
+  }
+}
+
+// Likewise the MSR-load loop.
+val vm_exit_msr_load : unit -> unit
+function vm_exit_msr_load() = {
+  var msr_off : qword = zeros();
+  var msr_rem : dword = vmcs.exit_msr_load_count;
+  while unsigned(msr_rem) > 0 do {
+    let entry_addr : qword = vmcs.exit_msr_load_addr + msr_off;
+    let msr_idx : dword = phys_read(entry_addr);
+    let msr_val : qword = phys_read(entry_addr + 8);
+    match msr_idx {
+      0xC0000080 => EFER = msr_val,
+      0xC0000100 => SegCache[FS].seg_base = msr_val,
+      0xC0000101 => SegCache[GS].seg_base = msr_val,
+      0xC0000102 => KERNEL_GS_BASE = msr_val,
+      _ => __wrmsr(msr_idx, msr_val),
+    };
+    msr_off = msr_off + 16;
+    msr_rem = msr_rem - 1
+  }
+}
+
 val complete_vm_exit : (dword, qword) -> unit
 function complete_vm_exit(reason, qual) = {
   // --- Save guest state to VMCS ---
@@ -566,24 +609,7 @@ function complete_vm_exit(reason, qual) = {
 
   // --- VM-exit MSR store (SDM §28.4.2) ---
   // Save guest MSRs listed in the MSR-store area.
-  if unsigned(vmcs.exit_msr_store_count) > 0 then {
-    var msr_off : qword = zeros();
-    var msr_rem : dword = vmcs.exit_msr_store_count;
-    while unsigned(msr_rem) > 0 do {
-      let entry_addr : qword = vmcs.exit_msr_store_addr + msr_off;
-      let msr_idx : dword = phys_read(entry_addr);
-      let msr_val : qword = match msr_idx {
-        0xC0000080 => EFER,
-        0xC0000100 => SegCache[FS].seg_base,
-        0xC0000101 => SegCache[GS].seg_base,
-        0xC0000102 => KERNEL_GS_BASE,
-        _ => __rdmsr(msr_idx),
-      };
-      phys_write(64, entry_addr + 8, msr_val);
-      msr_off = msr_off + 16;
-      msr_rem = msr_rem - 1
-    }
-  };
+  if unsigned(vmcs.exit_msr_store_count) > 0 then vm_exit_msr_store();
 
   // --- Load host state from VMCS ---
   CR0 = vmcs.host_cr0;
@@ -645,24 +671,7 @@ function complete_vm_exit(reason, qual) = {
 
   // --- VM-exit MSR load (SDM §28.5.4) ---
   // Load host MSRs from the MSR-load area.
-  if unsigned(vmcs.exit_msr_load_count) > 0 then {
-    var msr_off : qword = zeros();
-    var msr_rem : dword = vmcs.exit_msr_load_count;
-    while unsigned(msr_rem) > 0 do {
-      let entry_addr : qword = vmcs.exit_msr_load_addr + msr_off;
-      let msr_idx : dword = phys_read(entry_addr);
-      let msr_val : qword = phys_read(entry_addr + 8);
-      match msr_idx {
-        0xC0000080 => EFER = msr_val,
-        0xC0000100 => SegCache[FS].seg_base = msr_val,
-        0xC0000101 => SegCache[GS].seg_base = msr_val,
-        0xC0000102 => KERNEL_GS_BASE = msr_val,
-        _ => __wrmsr(msr_idx, msr_val),
-      };
-      msr_off = msr_off + 16;
-      msr_rem = msr_rem - 1
-    }
-  };
+  if unsigned(vmcs.exit_msr_load_count) > 0 then vm_exit_msr_load();
 
   // --- Return to VMX root operation ---
   in_vmx_non_root = false;

@@ -737,6 +737,19 @@ function validate_privilege_stack(sel, level) = {
   desc
 }
 
+// The writes of write_legacy_frame (a separate function: Lean 4.32's `do`
+// elaborator fails on the loops inline in its `try`).
+val write_legacy_frame_at : (qword, range(0, 280), vector(35, dword), range(1, 35), {16, 32}) -> unit
+function write_legacy_frame_at(addr, size, frame, count, width) = {
+  foreach (i from 0 to size - 1) {
+    let _ = translate_addr(addr + to_bits(64, i), PT_Write);
+    ()
+  };
+  foreach (i from 0 to count - 1) {
+    write_mem_linear(width, addr + to_bits(64, i * (width / 8)), frame[i][width - 1 .. 0])
+  }
+}
+
 // Write a checked legacy transfer frame without changing segment registers.
 // The complete destination range is validated before the first write.
 val write_legacy_frame : (SegDescCache, qword, vector(35, dword), range(1, 35), {16, 32}, cpl_t, dword) -> qword
@@ -751,15 +764,8 @@ function write_legacy_frame(desc, sp, frame, count, width, level, err) = {
   let addr = desc.seg_base + to_bits(64, bottom);
   let old_cpl = cur_cpl;
   cur_cpl = level;
-  try {
-    foreach (i from 0 to size - 1) {
-      let _ = translate_addr(addr + to_bits(64, i), PT_Write);
-      ()
-    };
-    foreach (i from 0 to count - 1) {
-      write_mem_linear(width, addr + to_bits(64, i * (width / 8)), frame[i][width - 1 .. 0])
-    }
-  } catch { e => { cur_cpl = old_cpl; throw e } };
+  try write_legacy_frame_at(addr, size, frame, count, width)
+  catch { e => { cur_cpl = old_cpl; throw e } };
   cur_cpl = old_cpl;
   to_bits(64, bottom)
 }
