@@ -49,6 +49,85 @@ function insn_breakpoint_matches(lin, enabled) = {
   hits
 }
 
+// The try blocks of step, in functions of their own: Sail's Lean backend
+// mistypes a try inside a function with early returns.
+val deliver_external_int : exception_vector -> unit
+function deliver_external_int(vec) =
+  try {
+    deliver_exception(vec, 0x00000000, EV_ExternalInt)
+  } catch {
+    Fault(vec2, err2) => {
+      fault_pending = true;
+      fault_vector = vec2;
+      fault_error_code = err2
+    },
+    VMExit(reason, qual) => {
+      complete_vm_exit(reason, qual)
+    },
+  }
+
+// Executes one instruction. 0: executed, 1: faulted, 2: event handled, step
+// finished.
+val step_execute : (qword, qword) -> range(0, 2)
+function step_execute(saved_rsp, saved_rflags) =
+  try {
+    // VME faults before the instruction when a virtual interrupt is
+    // both enabled and pending (SDM Vol.3B §23.3.2), even at IOPL 3.
+    if cur_mode == Virtual8086Mode & CR4[0] == bitone &
+       VIF == bitone & VIP == bitone then raise_GP0();
+    // Decode and execute one instruction
+    decode_execute();
+    0
+  } catch {
+    Fault(vec, err) => {
+      // The delivery of the fault is not part of a locked access.
+      locked_insn = false;
+      GPR[RSP] = saved_rsp;
+      write_rflags(saved_rflags);
+      VIF = saved_rflags[19];
+      VIP = saved_rflags[20];
+      if system_mode then {
+        // In system mode, deliver faults through the IDT.
+        try {
+          deliver_exception(vec, err, EV_Exception)
+          // RIP already set to handler by deliver_exception; skip normal advance
+        } catch {
+          // deliver_exception itself faulted — double/triple fault
+          Fault(vec2, err2) => {
+            fault_pending = true;
+            fault_vector = vec2;
+            fault_error_code = err2
+          },
+          // The exception bitmap intercepts the fault, or its delivery
+          // causes a VM exit (an EPT violation on the IDT or stack).
+          VMExit(reason, qual) => complete_vm_exit(reason, qual),
+        };
+        2
+      } else {
+        // RF as the pushed RFLAGS image would carry it (see
+        // deliver_exception): 1 for a fault-class exception, but the
+        // current value, cleared at the start of the instruction, for a
+        // software interrupt whatever its vector (SDM Vol.3B §20.3.1.1).
+        // INT n, INT3, INTO and INT1 set sw_return_rip before raising.
+        match sw_return_rip {
+          Some(_) => sw_return_rip = None(),
+          None()  => if is_fault_class(vec) then RF = 0b1,
+        };
+        fault_pending = true;
+        fault_vector = vec;
+        fault_error_code = err;
+        1
+      }
+    },
+    // VMX: VM exit from VMX non-root operation.
+    // Save guest state, load host state, record exit info.
+    VMExit(reason, qual) => {
+      locked_insn = false;
+      complete_vm_exit(reason, qual);
+      2
+    },
+  }
+
 // Decode and execute one instruction.
 // Sets fault_pending/fault_vector/fault_error_code on exception.
 val step : unit -> unit
@@ -95,21 +174,8 @@ function step() = {
         complete_vm_exit(VMEXIT_EXTERNAL_INT, zero_extend(to_bits(32, vec)));
         return ()
       };
-      try {
-        deliver_exception(vec, 0x00000000, EV_ExternalInt);
-        return ()
-      } catch {
-        Fault(vec2, err2) => {
-          fault_pending = true;
-          fault_vector = vec2;
-          fault_error_code = err2;
-          return ()
-        },
-        VMExit(reason, qual) => {
-          complete_vm_exit(reason, qual);
-          return ()
-        },
-      }
+      deliver_external_int(vec);
+      return ()
     }
   };
 
@@ -153,68 +219,9 @@ function step() = {
   // (POPF, IRET) is not trapped, the one that clears it still is.
   let tf_at_start : bool = TF == 0b1;
 
-  let faulted : bool =
-    try {
-      // VME faults before the instruction when a virtual interrupt is
-      // both enabled and pending (SDM Vol.3B §23.3.2), even at IOPL 3.
-      if cur_mode == Virtual8086Mode & CR4[0] == bitone &
-         VIF == bitone & VIP == bitone then raise_GP0();
-      // Decode and execute one instruction
-      decode_execute();
-      false
-    } catch {
-      Fault(vec, err) => {
-        // The delivery of the fault is not part of a locked access.
-        locked_insn = false;
-        GPR[RSP] = saved_rsp;
-        write_rflags(saved_rflags);
-        VIF = saved_rflags[19];
-        VIP = saved_rflags[20];
-        if system_mode then {
-          // In system mode, deliver faults through the IDT.
-          try {
-            deliver_exception(vec, err, EV_Exception);
-            // RIP already set to handler by deliver_exception; skip normal advance
-            return ()
-          } catch {
-            // deliver_exception itself faulted — double/triple fault
-            Fault(vec2, err2) => {
-              fault_pending = true;
-              fault_vector = vec2;
-              fault_error_code = err2;
-              return ()
-            },
-            // The exception bitmap intercepts the fault, or its delivery
-            // causes a VM exit (an EPT violation on the IDT or stack).
-            VMExit(reason, qual) => {
-              complete_vm_exit(reason, qual);
-              return ()
-            },
-          }
-        } else {
-          // RF as the pushed RFLAGS image would carry it (see
-          // deliver_exception): 1 for a fault-class exception, but the
-          // current value, cleared at the start of the instruction, for a
-          // software interrupt whatever its vector (SDM Vol.3B §20.3.1.1).
-          // INT n, INT3, INTO and INT1 set sw_return_rip before raising.
-          match sw_return_rip {
-            Some(_) => sw_return_rip = None(),
-            None()  => if is_fault_class(vec) then RF = 0b1,
-          };
-          fault_pending = true;
-          fault_vector = vec;
-          fault_error_code = err;
-          true
-        }
-      },
-      // VMX: VM exit from VMX non-root operation.
-      // Save guest state, load host state, record exit info.
-      VMExit(reason, qual) => {
-        locked_insn = false;
-        complete_vm_exit(reason, qual);
-        return ()
-      },
-    };
+  let step_res = step_execute(saved_rsp, saved_rflags);
+  if step_res == 2 then return ();
+  let faulted : bool = step_res == 1;
   locked_insn = false;
 
   // Advance RIP unless we faulted or halted.
