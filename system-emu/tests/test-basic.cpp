@@ -3164,6 +3164,23 @@ TEST(evex_masked_lane_and_sae_suppress_flags) {
   model.model_fini();
 }
 
+TEST(fxrstor_fxsave_xmm8_15_in_long_mode) {
+  // In 64-bit mode FXRSTOR and FXSAVE transfer XMM8-15 too. Sail's
+  // --Oconstant-fold once folded the cur_mode test that decides this.
+  x86::Model model;
+  init_model(model);
+  for (int i = 0; i < 16; i++) model.phys_mem.write64(0x200000 + 0xA0 + 16 * i, 0x1000 + i);
+  model.phys_mem.write64(0x200018, 0x1F80);  // MXCSR
+  model.zGPR.data[7] = 0x200000;             // RDI
+  // FXRSTOR [RDI]; ADD RDI, 0x200; FXSAVE [RDI]; HLT
+  u8 code[] = {0x0F, 0xAE, 0x0F, 0x48, 0x81, 0xC7, 0x00, 0x02, 0x00, 0x00,
+               0x0F, 0xAE, 0x07, 0xF4};
+  ASSERT_EQ(run_code(model, 0x100000, code, sizeof(code)), RUN_HALTED);
+  ASSERT_EQ(get_xmm_lo(model, 15), 0x100FULL);
+  ASSERT_EQ(model.phys_mem.read64(0x200200 + 0xA0 + 16 * 15), 0x100FULL);
+  model.model_fini();
+}
+
 // =========================================================================
 
 TEST(sse_shuffle_rip_relative_immediate) {
@@ -3561,6 +3578,7 @@ int main() {
   run_test_sse_unmasked_exception_xm();
   run_test_sse_comis_signals_qnan();
   run_test_evex_masked_lane_and_sae_suppress_flags();
+  run_test_fxrstor_fxsave_xmm8_15_in_long_mode();
 
   printf("\n%d passed, %d failed\n", tests_passed, tests_failed);
   return tests_failed > 0 ? 1 : 0;
