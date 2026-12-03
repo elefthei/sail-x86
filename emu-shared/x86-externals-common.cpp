@@ -13,6 +13,7 @@
 #include <x86intrin.h>
 #include <cstdlib>
 #include <climits>
+#include <initializer_list>
 
 // Debug trace to stderr (unbuffered, visible even when stdout is piped)
 int trace_stderr(const char *s) {
@@ -155,6 +156,405 @@ static inline u64 f64_daz_bits(u64 a, u32 mxcsr) {
 }
 
 // =========================================================================
+// SIMD floating-point exception flags (MXCSR bits 5:0, SDM Vol. 1 §11.5)
+// =========================================================================
+//
+// Each SSE/AVX FP extern ORs the exceptions its operation raises into
+// mxcsr_state.raised; the model takes them with __simd_fp_take_flags and
+// decides (per masks, AVX-512 write masks and {sae}) what reaches MXCSR or
+// becomes #XM.  The flags reported here are those for the operation's raw
+// (pre-DAZ) operands as if every exception were masked, except that UE is
+// also reported for an exact tiny result when MXCSR.UM is clear (an
+// unmasked underflow does not require inexactness).
+//
+// Scalar SSE operations with a host equivalent run that instruction on the
+// host under the guest's RC/DAZ/FTZ with all exceptions masked; the
+// remaining operations compute the flags in software.
+
+enum : u32 { FP_IE = 0x01, FP_DE = 0x02, FP_ZE = 0x04, FP_OE = 0x08, FP_UE = 0x10, FP_PE = 0x20 };
+
+struct FpFormat {
+  int bits;      // total width
+  int mant;      // explicit fraction bits
+  int emin;      // exponent of the smallest normal
+  int emax;      // exponent of the largest finite
+};
+static constexpr FpFormat FMT16{16, 10, -14, 15};
+static constexpr FpFormat FMT32{32, 23, -126, 127};
+static constexpr FpFormat FMT64{64, 52, -1022, 1023};
+
+static inline u64 fmt_exp_mask(const FpFormat &f) {
+  return ((1ULL << (f.bits - 1 - f.mant)) - 1) << f.mant;
+}
+static inline u64 fmt_frac_mask(const FpFormat &f) { return (1ULL << f.mant) - 1; }
+static inline bool fmt_is_nan(u64 x, const FpFormat &f) {
+  return (x & fmt_exp_mask(f)) == fmt_exp_mask(f) && (x & fmt_frac_mask(f)) != 0;
+}
+static inline bool fmt_is_snan(u64 x, const FpFormat &f) {
+  return fmt_is_nan(x, f) && !(x & (1ULL << (f.mant - 1)));
+}
+static inline bool fmt_is_denormal(u64 x, const FpFormat &f) {
+  return (x & fmt_exp_mask(f)) == 0 && (x & fmt_frac_mask(f)) != 0;
+}
+
+// IE for SNaN operands and DE for denormal ones (unless DAZ).  Returns
+// whether any operand is a NaN, in which case the operation itself raises
+// nothing else.
+static bool fp_operand_flags(std::initializer_list<u64> xs, const FpFormat &f,
+                             u32 guest, u32 *flags, bool denormal = true) {
+  bool nan = false;
+  for (u64 x : xs) {
+    if (fmt_is_nan(x, f)) {
+      nan = true;
+      if (fmt_is_snan(x, f)) *flags |= FP_IE;
+    }
+  }
+  if (!nan && denormal && !(guest & 0x40))
+    for (u64 x : xs)
+      if (fmt_is_denormal(x, f)) *flags |= FP_DE;
+  return nan;
+}
+
+// OE/UE/PE for rounding the value d to the result r in format f.  d is the
+// infinitely precise result if d_exact, otherwise it is merely known to be
+// inexact.  Tininess is detected after rounding, as on Intel processors.
+static u32 fp_rounding_flags(long double d, bool d_exact, long double r,
+                             const FpFormat &f, u32 guest) {
+  if (std::isnan(d) || std::isinf(d)) return 0;
+  u32 flags = 0;
+  bool inexact = !d_exact || r != d;
+  long double ad = std::fabs(d);
+  if (std::isinf(r) || ad >= std::ldexp(1.0L, f.emax + 1)) {
+    flags |= FP_OE | FP_PE;
+  } else if (d != 0) {
+    // Round to the format's precision with an unbounded exponent.
+    int e;
+    std::frexp(ad, &e);
+    long double q = std::ldexp(std::nearbyint(std::ldexp(ad, f.mant + 1 - e)), e - f.mant - 1);
+    bool tiny = q < std::ldexp(1.0L, f.emin);
+    bool um_masked = guest & 0x0800;
+    if (tiny && um_masked && (guest & 0x8000))
+      flags |= FP_UE | FP_PE;  // FTZ
+    else if (tiny && (inexact || !um_masked))
+      flags |= FP_UE;
+  }
+  if (inexact) flags |= FP_PE;
+  return flags;
+}
+
+// Flags for a result r_bits (format f) of an arithmetic operation whose
+// operands are in[] and whose value is d (see fp_rounding_flags).  A NaN
+// value without a NaN operand is an invalid operation.
+static u32 fp_arith_flags(std::initializer_list<u64> in, long double d, bool d_exact,
+                          long double r, const FpFormat &f, u32 guest) {
+  u32 flags = 0;
+  if (fp_operand_flags(in, f, guest, &flags)) return flags;
+  if (std::isnan(d)) return flags | FP_IE;
+  return flags | fp_rounding_flags(d, d_exact, r, f, guest);
+}
+
+static inline long double fmt_to_ld(u64 x, const FpFormat &f) {
+  if (f.bits == 16) { _Float16 h; u16 u = (u16)x; memcpy(&h, &u, 2); return h; }
+  if (f.bits == 32) { float v; u32 u = (u32)x; memcpy(&v, &u, 4); return v; }
+  double v; memcpy(&v, &x, 8); return v;
+}
+
+static inline u64 fmt_daz(u64 x, const FpFormat &f, u32 guest) {
+  if ((guest & 0x40) && fmt_is_denormal(x, f)) return x & (1ULL << (f.bits - 1));
+  return x;
+}
+
+// Float-to-integer conversion: IE for a NaN or an out-of-range result, PE
+// when the rounded value differs from the source.
+static u32 fp_to_int_flags(u64 x, const FpFormat &f, long double rounded,
+                           long double lo, long double hi_excl, u32 guest) {
+  if (fmt_is_nan(x, f)) return FP_IE;
+  long double v = fmt_to_ld(fmt_daz(x, f, guest), f);
+  if (!(rounded >= lo && rounded < hi_excl)) return FP_IE;
+  return rounded != v ? FP_PE : 0;
+}
+
+// The MXCSR used to run a guest operation on the host: the guest's
+// RC/FTZ/DAZ with all exceptions masked and no flags.  FTZ only applies
+// when underflow is masked.
+static inline u32 native_ctl(u32 guest) {
+  u32 m = (guest & 0xE040) | 0x1F80;
+  if (!(guest & 0x0800)) m &= ~0x8000u;
+  return m;
+}
+
+static inline u32 native_ue_fixup(u32 flags, u64 r, const FpFormat &f, u32 guest) {
+  if (!(guest & 0x0800) && fmt_is_denormal(r, f)) flags |= FP_UE;
+  return flags;
+}
+
+#define NATIVE_PROLOGUE "stmxcsr %[s]\n\tldmxcsr %[c]\n\t"
+#define NATIVE_EPILOGUE "\n\tstmxcsr %[o]\n\tldmxcsr %[s]"
+
+// x := x INSN y on xmm registers; FMT is the result format (nullptr when
+// the instruction produces no FP result).
+#define DEFINE_NATIVE_XX(NAME, INSN, FMT)                                      \
+  static u32 NAME(u64 a, u64 b, u32 guest) {                                   \
+    __m128i x = _mm_cvtsi64_si128((long long)a);                               \
+    __m128i y = _mm_cvtsi64_si128((long long)b);                               \
+    u32 ctl = native_ctl(guest), save, out;                                    \
+    asm volatile(NATIVE_PROLOGUE INSN " %[y], %[x]" NATIVE_EPILOGUE            \
+                 : [x] "+x"(x), [s] "=m"(save), [o] "=m"(out)                  \
+                 : [y] "x"(y), [c] "m"(ctl)                                    \
+                 : "cc");                                                      \
+    u32 flags = out & 0x3F;                                                    \
+    const FpFormat *fmt = FMT;                                                 \
+    if (fmt) flags = native_ue_fixup(flags, (u64)_mm_cvtsi128_si64(x), *fmt, guest); \
+    return flags;                                                              \
+  }
+
+// GPR := INSN xmm (float-to-integer conversions).
+#define DEFINE_NATIVE_TO_INT(NAME, INSN, MOD, T)                               \
+  static u32 NAME(u64 a, u32 guest) {                                          \
+    __m128i x = _mm_cvtsi64_si128((long long)a);                               \
+    T r;                                                                       \
+    u32 ctl = native_ctl(guest), save, out;                                    \
+    asm volatile(NATIVE_PROLOGUE INSN " %[x], %" MOD "[r]" NATIVE_EPILOGUE     \
+                 : [r] "=r"(r), [s] "=m"(save), [o] "=m"(out)                  \
+                 : [x] "x"(x), [c] "m"(ctl)                                    \
+                 : "cc");                                                      \
+    (void)r;                                                                   \
+    return out & 0x3F;                                                         \
+  }
+
+// xmm := INSN GPR (integer-to-float conversions).
+#define DEFINE_NATIVE_FROM_INT(NAME, INSN, T, FMT)                             \
+  static u32 NAME(u64 a, u32 guest) {                                          \
+    __m128i x = _mm_setzero_si128();                                           \
+    T v = (T)a;                                                                \
+    u32 ctl = native_ctl(guest), save, out;                                    \
+    asm volatile(NATIVE_PROLOGUE INSN " %[v], %[x]" NATIVE_EPILOGUE            \
+                 : [x] "+x"(x), [s] "=m"(save), [o] "=m"(out)                  \
+                 : [v] "r"(v), [c] "m"(ctl)                                    \
+                 : "cc");                                                      \
+    return native_ue_fixup(out & 0x3F, (u64)_mm_cvtsi128_si64(x), FMT, guest); \
+  }
+
+// x := x * y +/- z (VEX FMA, 213 form), when the host supports FMA.
+#define DEFINE_NATIVE_FMA(NAME, INSN, FMT)                                     \
+  static u32 NAME(u64 a, u64 b, u64 c, u32 guest) {                            \
+    __m128i x = _mm_cvtsi64_si128((long long)a);                               \
+    __m128i y = _mm_cvtsi64_si128((long long)b);                               \
+    __m128i z = _mm_cvtsi64_si128((long long)c);                               \
+    u32 ctl = native_ctl(guest), save, out;                                    \
+    asm volatile(NATIVE_PROLOGUE INSN " %[z], %[y], %[x]" NATIVE_EPILOGUE      \
+                 : [x] "+x"(x), [s] "=m"(save), [o] "=m"(out)                  \
+                 : [y] "x"(y), [z] "x"(z), [c] "m"(ctl)                        \
+                 : "cc");                                                      \
+    return native_ue_fixup(out & 0x3F, (u64)_mm_cvtsi128_si64(x), FMT, guest); \
+  }
+
+DEFINE_NATIVE_XX(native_addss, "addss", &FMT32)
+DEFINE_NATIVE_XX(native_subss, "subss", &FMT32)
+DEFINE_NATIVE_XX(native_mulss, "mulss", &FMT32)
+DEFINE_NATIVE_XX(native_divss, "divss", &FMT32)
+DEFINE_NATIVE_XX(native_minss, "minss", &FMT32)
+DEFINE_NATIVE_XX(native_maxss, "maxss", &FMT32)
+DEFINE_NATIVE_XX(native_sqrtss, "sqrtss", &FMT32)
+DEFINE_NATIVE_XX(native_ucomiss, "ucomiss", nullptr)
+DEFINE_NATIVE_XX(native_addsd, "addsd", &FMT64)
+DEFINE_NATIVE_XX(native_subsd, "subsd", &FMT64)
+DEFINE_NATIVE_XX(native_mulsd, "mulsd", &FMT64)
+DEFINE_NATIVE_XX(native_divsd, "divsd", &FMT64)
+DEFINE_NATIVE_XX(native_minsd, "minsd", &FMT64)
+DEFINE_NATIVE_XX(native_maxsd, "maxsd", &FMT64)
+DEFINE_NATIVE_XX(native_sqrtsd, "sqrtsd", &FMT64)
+DEFINE_NATIVE_XX(native_ucomisd, "ucomisd", nullptr)
+DEFINE_NATIVE_XX(native_cvtss2sd, "cvtss2sd", &FMT64)
+DEFINE_NATIVE_XX(native_cvtsd2ss, "cvtsd2ss", &FMT32)
+DEFINE_NATIVE_TO_INT(native_cvtss2si32, "cvtss2si", "k", u32)
+DEFINE_NATIVE_TO_INT(native_cvtss2si64, "cvtss2si", "q", u64)
+DEFINE_NATIVE_TO_INT(native_cvttss2si32, "cvttss2si", "k", u32)
+DEFINE_NATIVE_TO_INT(native_cvttss2si64, "cvttss2si", "q", u64)
+DEFINE_NATIVE_TO_INT(native_cvtsd2si32, "cvtsd2si", "k", u32)
+DEFINE_NATIVE_TO_INT(native_cvtsd2si64, "cvtsd2si", "q", u64)
+DEFINE_NATIVE_TO_INT(native_cvttsd2si32, "cvttsd2si", "k", u32)
+DEFINE_NATIVE_TO_INT(native_cvttsd2si64, "cvttsd2si", "q", u64)
+DEFINE_NATIVE_FROM_INT(native_cvtsi2ss32, "cvtsi2ssl", u32, FMT32)
+DEFINE_NATIVE_FROM_INT(native_cvtsi2ss64, "cvtsi2ssq", u64, FMT32)
+DEFINE_NATIVE_FROM_INT(native_cvtsi2sd64, "cvtsi2sdq", u64, FMT64)
+DEFINE_NATIVE_FMA(native_vfmadd213ss, "vfmadd213ss", FMT32)
+DEFINE_NATIVE_FMA(native_vfmsub213ss, "vfmsub213ss", FMT32)
+DEFINE_NATIVE_FMA(native_vfnmadd213ss, "vfnmadd213ss", FMT32)
+DEFINE_NATIVE_FMA(native_vfnmsub213ss, "vfnmsub213ss", FMT32)
+DEFINE_NATIVE_FMA(native_vfmadd213sd, "vfmadd213sd", FMT64)
+DEFINE_NATIVE_FMA(native_vfmsub213sd, "vfmsub213sd", FMT64)
+DEFINE_NATIVE_FMA(native_vfnmadd213sd, "vfnmadd213sd", FMT64)
+DEFINE_NATIVE_FMA(native_vfnmsub213sd, "vfnmsub213sd", FMT64)
+
+static bool host_has_fma() {
+  static const bool has = __builtin_cpu_supports("fma");
+  return has;
+}
+
+// Number of significant bits in the significand of x (0 for zero).
+static int fmt_sig_bits(u64 x, const FpFormat &f) {
+  u64 sig = x & fmt_frac_mask(f);
+  if (x & fmt_exp_mask(f)) sig |= 1ULL << f.mant;
+  if (!sig) return 0;
+  return 64 - __builtin_clzll(sig) - __builtin_ctzll(sig);
+}
+
+// Software flags for a fused multiply-add (f16, or hosts without FMA).
+// The product is exact in a long double when the operands' significands
+// are short enough; the sum's rounding error is checked with TwoSum.
+static u32 soft_fma_flags(u64 a, u64 b, u64 c, bool neg_prod, bool neg_c,
+                          const FpFormat &f, u32 guest) {
+  u32 flags = 0;
+  if (fp_operand_flags({a, b, c}, f, guest, &flags)) return flags;
+  fesetround(FE_TONEAREST);  // TwoSum needs round-to-nearest
+  long double la = fmt_to_ld(fmt_daz(a, f, guest), f);
+  long double lb = fmt_to_ld(fmt_daz(b, f, guest), f);
+  long double lc = fmt_to_ld(fmt_daz(c, f, guest), f);
+  long double p = la * lb;
+  if (neg_prod) p = -p;
+  if (neg_c) lc = -lc;
+  if ((std::isinf(p) && std::isinf(lc) && (p > 0) != (lc > 0)) ||
+      ((la == 0 && std::isinf(lb)) || (std::isinf(la) && lb == 0)))
+    return flags | FP_IE;
+  long double d = p + lc;
+  // TwoSum: the rounding error of p + lc.
+  long double bv = d - p;
+  long double err = (p - (d - bv)) + (lc - bv);
+  a = fmt_daz(a, f, guest);
+  b = fmt_daz(b, f, guest);
+  bool exact = err == 0 && fmt_sig_bits(a, f) + fmt_sig_bits(b, f) <= 64;
+  set_rounding((guest >> 13) & 3);
+  long double r = f.bits == 32 ? (long double)(float)d
+                : f.bits == 64 ? (long double)(double)d
+                               : (long double)(_Float16)d;
+  return flags | fp_rounding_flags(d, exact, r, f, guest);
+}
+
+static inline long double fmt_round(long double v, const FpFormat &f) {
+  return f.bits == 32 ? (long double)(float)v
+       : f.bits == 64 ? (long double)(double)v
+                      : (long double)(_Float16)v;
+}
+
+// Integer-to-float conversion of the (exactly representable) value v.
+static u32 int_to_fp_flags(long double v, const FpFormat &f, u32 guest) {
+  set_rounding((guest >> 13) & 3);
+  return fp_rounding_flags(v, true, fmt_round(v, f), f, guest);
+}
+
+// Float-to-float conversion of x (format from) to format to.
+static u32 fp_convert_flags(u64 x, const FpFormat &from, const FpFormat &to, u32 guest,
+                            bool denormal = true) {
+  u32 flags = 0;
+  if (fp_operand_flags({x}, from, guest, &flags, denormal)) return flags;
+  long double v = fmt_to_ld(fmt_daz(x, from, guest), from);
+  set_rounding((guest >> 13) & 3);
+  return flags | fp_rounding_flags(v, true, fmt_round(v, to), to, guest);
+}
+
+// Float-to-integer conversion with result range [lo, hi_excl).
+static u32 fp_to_int_range_flags(u64 x, const FpFormat &f, bool trunc,
+                                 long double lo, long double hi_excl, u32 guest) {
+  if (fmt_is_nan(x, f)) return FP_IE;
+  long double v = fmt_to_ld(fmt_daz(x, f, guest), f);
+  set_rounding((guest >> 13) & 3);
+  return fp_to_int_flags(x, f, trunc ? std::trunc(v) : std::nearbyint(v), lo, hi_excl, guest);
+}
+
+// Binary arithmetic on f16 operands (computed exactly in long double where
+// possible; division and square root check exactness on the rounded result).
+enum class SoftOp { Add, Sub, Mul, Div, Sqrt };
+static u32 soft_arith_flags(SoftOp op, u64 a, u64 b, const FpFormat &f, u32 guest) {
+  u32 flags = 0;
+  bool unary = op == SoftOp::Sqrt;
+  if (unary ? fp_operand_flags({a}, f, guest, &flags)
+            : fp_operand_flags({a, b}, f, guest, &flags))
+    return flags;
+  long double x = fmt_to_ld(fmt_daz(a, f, guest), f);
+  long double y = unary ? 0 : fmt_to_ld(fmt_daz(b, f, guest), f);
+  set_rounding((guest >> 13) & 3);
+  long double d;
+  bool exact = true;
+  switch (op) {
+  case SoftOp::Add: d = x + y; break;
+  case SoftOp::Sub: d = x - y; break;
+  case SoftOp::Mul: d = x * y; break;
+  case SoftOp::Div:
+    if (y == 0 && x != 0 && !std::isinf(x)) return flags | FP_ZE;
+    d = x / y;
+    if (!std::isnan(d) && !std::isinf(d)) exact = fmt_round(d, f) * y == x;
+    break;
+  case SoftOp::Sqrt:
+    d = std::sqrt(x);
+    if (!std::isnan(d) && !std::isinf(d)) { long double r = fmt_round(d, f); exact = r * r == x; }
+    break;
+  }
+  if (std::isnan(d)) return flags | FP_IE;
+  return flags | fp_rounding_flags(d, exact, fmt_round(d, f), f, guest);
+}
+
+// MIN/MAX: IE for any NaN operand, DE.
+static u32 minmax_flags(u64 a, u64 b, const FpFormat &f, u32 guest) {
+  u32 flags = 0;
+  if (fp_operand_flags({a, b}, f, guest, &flags)) flags |= FP_IE;
+  return flags;
+}
+
+// ROUND/VRNDSCALE/VREDUCE: IE for an SNaN, PE unless imm8[3] when the
+// rounding changes the value.
+static u32 round_flags(u64 a, u64 imm, const FpFormat &f, u32 guest) {
+  u32 flags = 0;
+  if (fp_operand_flags({a}, f, guest, &flags, false)) return flags;
+  long double v = fmt_to_ld(fmt_daz(a, f, guest), f);
+  if (!(imm & 8) && std::isfinite(v) && round_scaled(v, imm, guest, f.mant + 1) != v)
+    flags |= FP_PE;
+  return flags;
+}
+
+// VSCALEF: SRC1 * 2^floor(SRC2).
+static u32 scalef_flags(u64 a, u64 b, const FpFormat &f, u32 guest) {
+  u32 flags = 0;
+  if (fp_operand_flags({a, b}, f, guest, &flags)) return flags;
+  long double x = fmt_to_ld(fmt_daz(a, f, guest), f);
+  long double y = fmt_to_ld(fmt_daz(b, f, guest), f);
+  if (std::isinf(y) && ((y > 0 && x == 0) || (y < 0 && std::isinf(x)))) return flags | FP_IE;
+  if (std::isinf(x) || std::isinf(y) || x == 0) return flags;
+  long double e = std::floor(y);
+  e = e > 20000 ? 20000 : e < -20000 ? -20000 : e;
+  long double d = std::ldexp(x, (int)e);
+  set_rounding((guest >> 13) & 3);
+  return flags | fp_rounding_flags(d, true, fmt_round(d, f), f, guest);
+}
+
+// VGETMANT: IE for an SNaN or (sign_control[1]) a negative finite nonzero
+// source, DE.
+static u32 getmant_flags(u64 a, u64 imm, const FpFormat &f, u32 guest) {
+  u32 flags = 0;
+  if (fp_operand_flags({a}, f, guest, &flags)) return flags;
+  long double v = fmt_to_ld(fmt_daz(a, f, guest), f);
+  if ((imm & 8) && v < 0 && std::isfinite(v)) flags |= FP_IE;
+  return flags;
+}
+
+// VFIXUPIMM: imm8 selects ZE/IE per token class of SRC1 (SDM Vol. 2C).
+static u32 fixupimm_flags(u64 src1, u64 imm, const FpFormat &f) {
+  u64 sign = 1ULL << (f.bits - 1);
+  u64 one = f.bits == 32 ? 0x3F800000ULL : 0x3FF0000000000000ULL;
+  bool inf = (src1 & ~sign) == fmt_exp_mask(f);
+  if (fmt_is_snan(src1, f)) return (imm & 0x10) ? FP_IE : 0;
+  if (fmt_is_nan(src1, f)) return 0;
+  if ((src1 & ~sign) == 0) return ((imm & 0x01) ? FP_ZE : 0) | ((imm & 0x02) ? FP_IE : 0);
+  if (src1 == one) return ((imm & 0x04) ? FP_ZE : 0) | ((imm & 0x08) ? FP_IE : 0);
+  if (inf) return (imm & ((src1 & sign) ? 0x20 : 0x80)) ? FP_IE : 0;
+  if (src1 & sign) return (imm & 0x40) ? FP_IE : 0;
+  return 0;
+}
+
+#define RAISE_FP(x) (mxcsr_state.raised |= (x))
+#define GUEST_MXCSR (mxcsr_state.mxcsr)
+
+// =========================================================================
 // Helper: convert between lbits (Sail arbitrary-width bitvector) and bytes
 // =========================================================================
 
@@ -215,6 +615,7 @@ static bool f64_nan_prop(u64 a, u64 b, u64 *out) {
 }
 
 u64 Model::z__f32_add(u64 a, u64 b) {
+  RAISE_FP(native_addss(a, b, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   b = f32_daz_bits(b, mxcsr_state.mxcsr);
   u64 nr;
@@ -232,6 +633,7 @@ u64 Model::z__f32_add(u64 a, u64 b) {
 }
 
 u64 Model::z__f32_sub(u64 a, u64 b) {
+  RAISE_FP(native_subss(a, b, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   b = f32_daz_bits(b, mxcsr_state.mxcsr);
   u64 nr;
@@ -249,6 +651,7 @@ u64 Model::z__f32_sub(u64 a, u64 b) {
 }
 
 u64 Model::z__f32_mul(u64 a, u64 b) {
+  RAISE_FP(native_mulss(a, b, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   b = f32_daz_bits(b, mxcsr_state.mxcsr);
   u64 nr;
@@ -266,6 +669,7 @@ u64 Model::z__f32_mul(u64 a, u64 b) {
 }
 
 u64 Model::z__f32_div(u64 a, u64 b) {
+  RAISE_FP(native_divss(a, b, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   b = f32_daz_bits(b, mxcsr_state.mxcsr);
   u64 nr;
@@ -283,6 +687,7 @@ u64 Model::z__f32_div(u64 a, u64 b) {
 }
 
 u64 Model::z__f32_sqrt(u64 a) {
+  RAISE_FP(native_sqrtss(0, a, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   float fa;
   memcpy(&fa, &a, 4);
@@ -294,6 +699,7 @@ u64 Model::z__f32_sqrt(u64 a) {
 }
 
 u64 Model::z__f32_min(u64 a, u64 b) {
+  RAISE_FP(native_minss(a, b, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   b = f32_daz_bits(b, mxcsr_state.mxcsr);
   float fa;
@@ -315,6 +721,7 @@ u64 Model::z__f32_min(u64 a, u64 b) {
 }
 
 u64 Model::z__f32_max(u64 a, u64 b) {
+  RAISE_FP(native_maxss(a, b, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   b = f32_daz_bits(b, mxcsr_state.mxcsr);
   float fa;
@@ -356,6 +763,7 @@ u64 Model::z__f32_rsqrt(u64 a) {
 }
 
 u64 Model::z__f32_round(u64 a, u64 imm8) {
+  RAISE_FP(round_flags(a, imm8 & 0x0F, FMT32, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   float fa;
   memcpy(&fa, &a, 4);
@@ -370,6 +778,7 @@ u64 Model::z__f32_round(u64 a, u64 imm8) {
 // =========================================================================
 
 u64 Model::z__f64_add(u64 a, u64 b) {
+  RAISE_FP(native_addsd(a, b, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   b = f64_daz_bits(b, mxcsr_state.mxcsr);
   u64 nr;
@@ -387,6 +796,7 @@ u64 Model::z__f64_add(u64 a, u64 b) {
 }
 
 u64 Model::z__f64_sub(u64 a, u64 b) {
+  RAISE_FP(native_subsd(a, b, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   b = f64_daz_bits(b, mxcsr_state.mxcsr);
   u64 nr;
@@ -404,6 +814,7 @@ u64 Model::z__f64_sub(u64 a, u64 b) {
 }
 
 u64 Model::z__f64_mul(u64 a, u64 b) {
+  RAISE_FP(native_mulsd(a, b, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   b = f64_daz_bits(b, mxcsr_state.mxcsr);
   u64 nr;
@@ -421,6 +832,7 @@ u64 Model::z__f64_mul(u64 a, u64 b) {
 }
 
 u64 Model::z__f64_div(u64 a, u64 b) {
+  RAISE_FP(native_divsd(a, b, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   b = f64_daz_bits(b, mxcsr_state.mxcsr);
   u64 nr;
@@ -438,6 +850,7 @@ u64 Model::z__f64_div(u64 a, u64 b) {
 }
 
 u64 Model::z__f64_sqrt(u64 a) {
+  RAISE_FP(native_sqrtsd(0, a, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   double fa;
   memcpy(&fa, &a, 8);
@@ -449,6 +862,7 @@ u64 Model::z__f64_sqrt(u64 a) {
 }
 
 u64 Model::z__f64_min(u64 a, u64 b) {
+  RAISE_FP(native_minsd(a, b, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   b = f64_daz_bits(b, mxcsr_state.mxcsr);
   double fa;
@@ -470,6 +884,7 @@ u64 Model::z__f64_min(u64 a, u64 b) {
 }
 
 u64 Model::z__f64_max(u64 a, u64 b) {
+  RAISE_FP(native_maxsd(a, b, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   b = f64_daz_bits(b, mxcsr_state.mxcsr);
   double fa;
@@ -491,6 +906,7 @@ u64 Model::z__f64_max(u64 a, u64 b) {
 }
 
 u64 Model::z__f64_round(u64 a, u64 imm8) {
+  RAISE_FP(round_flags(a, imm8 & 0x0F, FMT64, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   double fa;
   memcpy(&fa, &a, 8);
@@ -505,6 +921,7 @@ u64 Model::z__f64_round(u64 a, u64 imm8) {
 // =========================================================================
 
 enum zFPCompareResult Model::z__f32_compare(u64 a, u64 b) {
+  RAISE_FP(native_ucomiss(a, b, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   b = f32_daz_bits(b, mxcsr_state.mxcsr);
   float fa;
@@ -521,6 +938,7 @@ enum zFPCompareResult Model::z__f32_compare(u64 a, u64 b) {
 }
 
 enum zFPCompareResult Model::z__f64_compare(u64 a, u64 b) {
+  RAISE_FP(native_ucomisd(a, b, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   b = f64_daz_bits(b, mxcsr_state.mxcsr);
   double fa;
@@ -537,6 +955,11 @@ enum zFPCompareResult Model::z__f64_compare(u64 a, u64 b) {
 }
 
 enum zFPCompareResult Model::z__f16_compare(u64 a, u64 b) {
+  {
+    u32 flags = 0;
+    fp_operand_flags({a, b}, FMT16, GUEST_MXCSR, &flags);
+    RAISE_FP(flags);
+  }
   // Convert FP16 to FP32 for comparison
   _Float16 ha;
   _Float16 hb;
@@ -568,6 +991,7 @@ u64 Model::z__int32_to_f64(u64 a) {
 }
 
 u64 Model::z__int64_to_f64(u64 a) {
+  RAISE_FP(native_cvtsi2sd64(a, GUEST_MXCSR));
   i64 ia = (i64)a;
   SYNC_MXCSR_RC();
   double fr = (double)ia;
@@ -577,6 +1001,7 @@ u64 Model::z__int64_to_f64(u64 a) {
 }
 
 u64 Model::z__int32_to_f32(u64 a) {
+  RAISE_FP(native_cvtsi2ss32(a, GUEST_MXCSR));
   i32 ia = (i32)a;
   SYNC_MXCSR_RC();
   float fr = (float)ia;
@@ -586,6 +1011,7 @@ u64 Model::z__int32_to_f32(u64 a) {
 }
 
 u64 Model::z__int64_to_f32(u64 a) {
+  RAISE_FP(native_cvtsi2ss64(a, GUEST_MXCSR));
   i64 ia = (i64)a;
   SYNC_MXCSR_RC();
   float fr = (float)ia;
@@ -595,6 +1021,7 @@ u64 Model::z__int64_to_f32(u64 a) {
 }
 
 u64 Model::z__f64_to_int32(u64 a) {
+  RAISE_FP(native_cvtsd2si32(a, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   double fa;
   memcpy(&fa, &a, 8);
@@ -608,6 +1035,7 @@ u64 Model::z__f64_to_int32(u64 a) {
 }
 
 u64 Model::z__f64_to_int64(u64 a) {
+  RAISE_FP(native_cvtsd2si64(a, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   double fa;
   memcpy(&fa, &a, 8);
@@ -619,6 +1047,7 @@ u64 Model::z__f64_to_int64(u64 a) {
 }
 
 u64 Model::z__f32_to_int32(u64 a) {
+  RAISE_FP(native_cvtss2si32(a, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   float fa;
   memcpy(&fa, &a, 4);
@@ -632,6 +1061,7 @@ u64 Model::z__f32_to_int32(u64 a) {
 }
 
 u64 Model::z__f32_to_int64(u64 a) {
+  RAISE_FP(native_cvtss2si64(a, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   float fa;
   memcpy(&fa, &a, 4);
@@ -643,6 +1073,7 @@ u64 Model::z__f32_to_int64(u64 a) {
 }
 
 u64 Model::z__f64_to_int32_trunc(u64 a) {
+  RAISE_FP(native_cvttsd2si32(a, GUEST_MXCSR));
   double fa;
   memcpy(&fa, &a, 8);
   if (__builtin_isnan(fa) || __builtin_isinf(fa))
@@ -654,6 +1085,7 @@ u64 Model::z__f64_to_int32_trunc(u64 a) {
 }
 
 u64 Model::z__f64_to_int64_trunc(u64 a) {
+  RAISE_FP(native_cvttsd2si64(a, GUEST_MXCSR));
   double fa;
   memcpy(&fa, &a, 8);
   if (__builtin_isnan(fa) || __builtin_isinf(fa))
@@ -666,6 +1098,7 @@ u64 Model::z__f64_to_int64_trunc(u64 a) {
 }
 
 u64 Model::z__f32_to_int32_trunc(u64 a) {
+  RAISE_FP(native_cvttss2si32(a, GUEST_MXCSR));
   float fa;
   memcpy(&fa, &a, 4);
   if (__builtin_isnan(fa) || __builtin_isinf(fa))
@@ -677,6 +1110,7 @@ u64 Model::z__f32_to_int32_trunc(u64 a) {
 }
 
 u64 Model::z__f32_to_int64_trunc(u64 a) {
+  RAISE_FP(native_cvttss2si64(a, GUEST_MXCSR));
   float fa;
   memcpy(&fa, &a, 4);
   if (__builtin_isnan(fa) || __builtin_isinf(fa))
@@ -689,6 +1123,7 @@ u64 Model::z__f32_to_int64_trunc(u64 a) {
 }
 
 u64 Model::z__f64_to_f32(u64 a) {
+  RAISE_FP(native_cvtsd2ss(0, a, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   double fa;
   memcpy(&fa, &a, 8);
@@ -700,6 +1135,7 @@ u64 Model::z__f64_to_f32(u64 a) {
 }
 
 u64 Model::z__f32_to_f64(u64 a) {
+  RAISE_FP(native_cvtss2sd(0, a, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   float fa;
   memcpy(&fa, &a, 4);
@@ -1166,6 +1602,12 @@ u64 Model::z__stmxcsr(unit) {
   return mxcsr_state.mxcsr;
 }
 
+u64 Model::z__simd_fp_take_flags(unit) {
+  u64 flags = mxcsr_state.raised & 0x3F;
+  mxcsr_state.raised = 0;
+  return flags;
+}
+
 // =========================================================================
 // RDTSC
 // =========================================================================
@@ -1261,6 +1703,8 @@ unit Model::z__syscall(u64 rip, u64 rflags) {
 // =========================================================================
 
 u64 Model::z__f32_fmadd(u64 a, u64 b, u64 c) {
+  RAISE_FP(host_has_fma() ? native_vfmadd213ss(a, b, c, GUEST_MXCSR)
+                          : soft_fma_flags(a, b, c, false, false, FMT32, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   b = f32_daz_bits(b, mxcsr_state.mxcsr);
   c = f32_daz_bits(c, mxcsr_state.mxcsr);
@@ -1278,6 +1722,8 @@ u64 Model::z__f32_fmadd(u64 a, u64 b, u64 c) {
 }
 
 u64 Model::z__f32_fmsub(u64 a, u64 b, u64 c) {
+  RAISE_FP(host_has_fma() ? native_vfmsub213ss(a, b, c, GUEST_MXCSR)
+                          : soft_fma_flags(a, b, c, false, true, FMT32, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   b = f32_daz_bits(b, mxcsr_state.mxcsr);
   c = f32_daz_bits(c, mxcsr_state.mxcsr);
@@ -1295,6 +1741,8 @@ u64 Model::z__f32_fmsub(u64 a, u64 b, u64 c) {
 }
 
 u64 Model::z__f32_fnmadd(u64 a, u64 b, u64 c) {
+  RAISE_FP(host_has_fma() ? native_vfnmadd213ss(a, b, c, GUEST_MXCSR)
+                          : soft_fma_flags(a, b, c, true, false, FMT32, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   b = f32_daz_bits(b, mxcsr_state.mxcsr);
   c = f32_daz_bits(c, mxcsr_state.mxcsr);
@@ -1312,6 +1760,8 @@ u64 Model::z__f32_fnmadd(u64 a, u64 b, u64 c) {
 }
 
 u64 Model::z__f32_fnmsub(u64 a, u64 b, u64 c) {
+  RAISE_FP(host_has_fma() ? native_vfnmsub213ss(a, b, c, GUEST_MXCSR)
+                          : soft_fma_flags(a, b, c, true, true, FMT32, GUEST_MXCSR));
   a = f32_daz_bits(a, mxcsr_state.mxcsr);
   b = f32_daz_bits(b, mxcsr_state.mxcsr);
   c = f32_daz_bits(c, mxcsr_state.mxcsr);
@@ -1329,6 +1779,8 @@ u64 Model::z__f32_fnmsub(u64 a, u64 b, u64 c) {
 }
 
 u64 Model::z__f64_fmadd(u64 a, u64 b, u64 c) {
+  RAISE_FP(host_has_fma() ? native_vfmadd213sd(a, b, c, GUEST_MXCSR)
+                          : soft_fma_flags(a, b, c, false, false, FMT64, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   b = f64_daz_bits(b, mxcsr_state.mxcsr);
   c = f64_daz_bits(c, mxcsr_state.mxcsr);
@@ -1346,6 +1798,8 @@ u64 Model::z__f64_fmadd(u64 a, u64 b, u64 c) {
 }
 
 u64 Model::z__f64_fmsub(u64 a, u64 b, u64 c) {
+  RAISE_FP(host_has_fma() ? native_vfmsub213sd(a, b, c, GUEST_MXCSR)
+                          : soft_fma_flags(a, b, c, false, true, FMT64, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   b = f64_daz_bits(b, mxcsr_state.mxcsr);
   c = f64_daz_bits(c, mxcsr_state.mxcsr);
@@ -1363,6 +1817,8 @@ u64 Model::z__f64_fmsub(u64 a, u64 b, u64 c) {
 }
 
 u64 Model::z__f64_fnmadd(u64 a, u64 b, u64 c) {
+  RAISE_FP(host_has_fma() ? native_vfnmadd213sd(a, b, c, GUEST_MXCSR)
+                          : soft_fma_flags(a, b, c, true, false, FMT64, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   b = f64_daz_bits(b, mxcsr_state.mxcsr);
   c = f64_daz_bits(c, mxcsr_state.mxcsr);
@@ -1380,6 +1836,8 @@ u64 Model::z__f64_fnmadd(u64 a, u64 b, u64 c) {
 }
 
 u64 Model::z__f64_fnmsub(u64 a, u64 b, u64 c) {
+  RAISE_FP(host_has_fma() ? native_vfnmsub213sd(a, b, c, GUEST_MXCSR)
+                          : soft_fma_flags(a, b, c, true, true, FMT64, GUEST_MXCSR));
   a = f64_daz_bits(a, mxcsr_state.mxcsr);
   b = f64_daz_bits(b, mxcsr_state.mxcsr);
   c = f64_daz_bits(c, mxcsr_state.mxcsr);
@@ -1451,6 +1909,7 @@ u64 Model::z__vdpbf16ps_elem(u64 dst, u64 src1, u64 src2) {
 // =========================================================================
 
 u64 Model::z__f32_to_uint32_trunc(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT32, true, 0, 4294967296.0L, GUEST_MXCSR));
   float fa;
   memcpy(&fa, &a, 4);
   if (std::isnan(fa) || fa < 0.0f || fa >= 4294967296.0f) return 0xFFFFFFFF;
@@ -1458,6 +1917,7 @@ u64 Model::z__f32_to_uint32_trunc(u64 a) {
 }
 
 u64 Model::z__f32_to_uint32(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT32, false, 0, 4294967296.0L, GUEST_MXCSR));
   float fa;
   memcpy(&fa, &a, 4);
   SYNC_MXCSR_RC();
@@ -1467,6 +1927,7 @@ u64 Model::z__f32_to_uint32(u64 a) {
 }
 
 u64 Model::z__f32_to_uint64_trunc(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT32, true, 0, 18446744073709551616.0L, GUEST_MXCSR));
   float fa;
   memcpy(&fa, &a, 4);
   if (std::isnan(fa) || fa < 0.0f || fa >= 18446744073709551616.0f) return 0xFFFFFFFFFFFFFFFF;
@@ -1474,6 +1935,7 @@ u64 Model::z__f32_to_uint64_trunc(u64 a) {
 }
 
 u64 Model::z__f32_to_uint64(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT32, false, 0, 18446744073709551616.0L, GUEST_MXCSR));
   float fa;
   memcpy(&fa, &a, 4);
   SYNC_MXCSR_RC();
@@ -1483,6 +1945,7 @@ u64 Model::z__f32_to_uint64(u64 a) {
 }
 
 u64 Model::z__f64_to_uint32_trunc(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT64, true, 0, 4294967296.0L, GUEST_MXCSR));
   double fa;
   memcpy(&fa, &a, 8);
   if (std::isnan(fa) || fa < 0.0 || fa >= 4294967296.0) return 0xFFFFFFFF;
@@ -1490,6 +1953,7 @@ u64 Model::z__f64_to_uint32_trunc(u64 a) {
 }
 
 u64 Model::z__f64_to_uint32(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT64, false, 0, 4294967296.0L, GUEST_MXCSR));
   double fa;
   memcpy(&fa, &a, 8);
   SYNC_MXCSR_RC();
@@ -1499,6 +1963,7 @@ u64 Model::z__f64_to_uint32(u64 a) {
 }
 
 u64 Model::z__f64_to_uint64_trunc(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT64, true, 0, 18446744073709551616.0L, GUEST_MXCSR));
   double fa;
   memcpy(&fa, &a, 8);
   if (std::isnan(fa) || fa < 0.0 || fa >= 18446744073709551616.0) return 0xFFFFFFFFFFFFFFFF;
@@ -1506,6 +1971,7 @@ u64 Model::z__f64_to_uint64_trunc(u64 a) {
 }
 
 u64 Model::z__f64_to_uint64(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT64, false, 0, 18446744073709551616.0L, GUEST_MXCSR));
   double fa;
   memcpy(&fa, &a, 8);
   SYNC_MXCSR_RC();
@@ -1515,6 +1981,7 @@ u64 Model::z__f64_to_uint64(u64 a) {
 }
 
 u64 Model::z__uint32_to_f32(u64 a) {
+  RAISE_FP(int_to_fp_flags((long double)(u32)a, FMT32, GUEST_MXCSR));
   SYNC_MXCSR_RC();
   float fr = (float)(u32)a;
   u32 r;
@@ -1523,6 +1990,7 @@ u64 Model::z__uint32_to_f32(u64 a) {
 }
 
 u64 Model::z__uint64_to_f32(u64 a) {
+  RAISE_FP(int_to_fp_flags((long double)(u64)a, FMT32, GUEST_MXCSR));
   SYNC_MXCSR_RC();
   float fr = (float)(u64)a;
   u32 r;
@@ -1531,6 +1999,7 @@ u64 Model::z__uint64_to_f32(u64 a) {
 }
 
 u64 Model::z__uint32_to_f64(u64 a) {
+  RAISE_FP(int_to_fp_flags((long double)(u32)a, FMT64, GUEST_MXCSR));
   double fr = (double)(u32)a;
   u64 r;
   memcpy(&r, &fr, 8);
@@ -1538,6 +2007,7 @@ u64 Model::z__uint32_to_f64(u64 a) {
 }
 
 u64 Model::z__uint64_to_f64(u64 a) {
+  RAISE_FP(int_to_fp_flags((long double)(u64)a, FMT64, GUEST_MXCSR));
   SYNC_MXCSR_RC();
   double fr = (double)(u64)a;
   u64 r;
@@ -1551,6 +2021,7 @@ u64 Model::z__uint64_to_f64(u64 a) {
 
 // VSCALEF: result = src1 * 2^(floor(src2))
 u64 Model::z__f32_scalef(u64 a, u64 b) {
+  RAISE_FP(scalef_flags(a, b, FMT32, GUEST_MXCSR));
   float fa;
   float fb;
   memcpy(&fa, &a, 4);
@@ -1562,6 +2033,7 @@ u64 Model::z__f32_scalef(u64 a, u64 b) {
 }
 
 u64 Model::z__f64_scalef(u64 a, u64 b) {
+  RAISE_FP(scalef_flags(a, b, FMT64, GUEST_MXCSR));
   double da;
   double db;
   memcpy(&da, &a, 8);
@@ -1573,6 +2045,11 @@ u64 Model::z__f64_scalef(u64 a, u64 b) {
 
 // VGETEXP: extract unbiased exponent as FP value
 u64 Model::z__f32_getexp(u64 a) {
+  {
+    u32 flags = 0;
+    fp_operand_flags({a}, FMT32, GUEST_MXCSR, &flags);
+    RAISE_FP(flags);
+  }
   float fa;
   memcpy(&fa, &a, 4);
   if (fa == 0.0f || fa == -0.0f) {
@@ -1601,6 +2078,11 @@ u64 Model::z__f32_getexp(u64 a) {
 }
 
 u64 Model::z__f64_getexp(u64 a) {
+  {
+    u32 flags = 0;
+    fp_operand_flags({a}, FMT64, GUEST_MXCSR, &flags);
+    RAISE_FP(flags);
+  }
   double da;
   memcpy(&da, &a, 8);
   if (da == 0.0 || da == -0.0) {
@@ -1714,6 +2196,7 @@ u64 Model::z__f64_exp2(u64 a) {
 
 // VRNDSCALE: round to 2^-imm8[7:4] (see round_scaled for the imm8 layout)
 u64 Model::z__f32_rndscale(u64 a, u64 imm) {
+  RAISE_FP(round_flags(a, imm, FMT32, GUEST_MXCSR));
   float fa;
   memcpy(&fa, &a, 4);
   float result = round_scaled(fa, imm, mxcsr_state.mxcsr, 24);
@@ -1723,6 +2206,7 @@ u64 Model::z__f32_rndscale(u64 a, u64 imm) {
 }
 
 u64 Model::z__f64_rndscale(u64 a, u64 imm) {
+  RAISE_FP(round_flags(a, imm, FMT64, GUEST_MXCSR));
   double da;
   memcpy(&da, &a, 8);
   double result = round_scaled(da, imm, mxcsr_state.mxcsr, 53);
@@ -1734,6 +2218,7 @@ u64 Model::z__f64_rndscale(u64 a, u64 imm) {
 // imm8[1:0] = normalization interval: 0=[1,2), 1=[1/2,2), 2=[1/2,1), 3=[3/4,3/2)
 // imm8[3:2] = sign control: sc[0]=0 preserve src sign, sc[0]=1 force positive
 u64 Model::z__f32_getmant(u64 a, u64 imm) {
+  RAISE_FP(getmant_flags(a, imm, FMT32, GUEST_MXCSR));
   float fa;
   memcpy(&fa, &a, 4);
   if (std::isnan(fa) || std::isinf(fa) || fa == 0.0f) {
@@ -1777,6 +2262,7 @@ u64 Model::z__f32_getmant(u64 a, u64 imm) {
 }
 
 u64 Model::z__f64_getmant(u64 a, u64 imm) {
+  RAISE_FP(getmant_flags(a, imm, FMT64, GUEST_MXCSR));
   double da;
   memcpy(&da, &a, 8);
   if (std::isnan(da) || std::isinf(da) || da == 0.0)
@@ -1877,6 +2363,7 @@ static u32 fixupimm_sp_response(u32 dst, u32 src1, u32 tbl, u8 imm) {
 }
 
 u64 Model::z__f32_fixupimm(u64 dst, u64 src1, u64 src2, u64 imm) {
+  RAISE_FP(fixupimm_flags(src1, imm, FMT32));
   return fixupimm_sp_response((u32)dst, (u32)src1, (u32)src2, (u8)imm);
 }
 
@@ -1924,6 +2411,7 @@ static u64 fixupimm_dp_response(u64 dst, u64 src1, u64 tbl, u8 imm) {
 }
 
 u64 Model::z__f64_fixupimm(u64 dst, u64 src1, u64 src2, u64 imm) {
+  RAISE_FP(fixupimm_flags(src1, imm, FMT64));
   return fixupimm_dp_response(dst, src1, src2, (u8)imm);
 }
 
@@ -1987,6 +2475,7 @@ static inline u16 f16_arith(u64 a_bits, u64 b_bits, u32 mxcsr,
 }
 
 u64 Model::z__f16_add(u64 a, u64 b) {
+  RAISE_FP(soft_arith_flags(SoftOp::Add, a, b, FMT16, GUEST_MXCSR));
   u64 nr;
   if (f16_nan_prop(a, b, &nr)) return nr;
   return f16_arith(a, b, mxcsr_state.mxcsr,
@@ -1994,6 +2483,7 @@ u64 Model::z__f16_add(u64 a, u64 b) {
 }
 
 u64 Model::z__f16_sub(u64 a, u64 b) {
+  RAISE_FP(soft_arith_flags(SoftOp::Sub, a, b, FMT16, GUEST_MXCSR));
   u64 nr;
   if (f16_nan_prop(a, b, &nr)) return nr;
   return f16_arith(a, b, mxcsr_state.mxcsr,
@@ -2001,6 +2491,7 @@ u64 Model::z__f16_sub(u64 a, u64 b) {
 }
 
 u64 Model::z__f16_mul(u64 a, u64 b) {
+  RAISE_FP(soft_arith_flags(SoftOp::Mul, a, b, FMT16, GUEST_MXCSR));
   u64 nr;
   if (f16_nan_prop(a, b, &nr)) return nr;
   return f16_arith(a, b, mxcsr_state.mxcsr,
@@ -2008,6 +2499,7 @@ u64 Model::z__f16_mul(u64 a, u64 b) {
 }
 
 u64 Model::z__f16_div(u64 a, u64 b) {
+  RAISE_FP(soft_arith_flags(SoftOp::Div, a, b, FMT16, GUEST_MXCSR));
   u64 nr;
   if (f16_nan_prop(a, b, &nr)) return nr;
   return f16_arith(a, b, mxcsr_state.mxcsr,
@@ -2015,6 +2507,7 @@ u64 Model::z__f16_div(u64 a, u64 b) {
 }
 
 u64 Model::z__f16_sqrt(u64 a) {
+  RAISE_FP(soft_arith_flags(SoftOp::Sqrt, a, 0, FMT16, GUEST_MXCSR));
   a = f16_daz_bits(a, mxcsr_state.mxcsr);
   _Float16 ha;
   u16 ua = (u16)a;
@@ -2030,6 +2523,7 @@ u64 Model::z__f16_sqrt(u64 a) {
 }
 
 u64 Model::z__f16_min(u64 a, u64 b) {
+  RAISE_FP(minmax_flags(a, b, FMT16, GUEST_MXCSR));
   a = f16_daz_bits(a, mxcsr_state.mxcsr);
   b = f16_daz_bits(b, mxcsr_state.mxcsr);
   u16 ua = (u16)a, ub = (u16)b;
@@ -2048,6 +2542,7 @@ u64 Model::z__f16_min(u64 a, u64 b) {
 }
 
 u64 Model::z__f16_max(u64 a, u64 b) {
+  RAISE_FP(minmax_flags(a, b, FMT16, GUEST_MXCSR));
   a = f16_daz_bits(a, mxcsr_state.mxcsr);
   b = f16_daz_bits(b, mxcsr_state.mxcsr);
   u16 ua = (u16)a, ub = (u16)b;
@@ -2066,6 +2561,7 @@ u64 Model::z__f16_max(u64 a, u64 b) {
 
 // FP16 FMA
 u64 Model::z__f16_fmadd(u64 a, u64 b, u64 c) {
+  RAISE_FP(soft_fma_flags(a, b, c, false, false, FMT16, GUEST_MXCSR));
   a = f16_daz_bits(a, mxcsr_state.mxcsr);
   b = f16_daz_bits(b, mxcsr_state.mxcsr);
   c = f16_daz_bits(c, mxcsr_state.mxcsr);
@@ -2079,6 +2575,7 @@ u64 Model::z__f16_fmadd(u64 a, u64 b, u64 c) {
 }
 
 u64 Model::z__f16_fmsub(u64 a, u64 b, u64 c) {
+  RAISE_FP(soft_fma_flags(a, b, c, false, true, FMT16, GUEST_MXCSR));
   a = f16_daz_bits(a, mxcsr_state.mxcsr);
   b = f16_daz_bits(b, mxcsr_state.mxcsr);
   c = f16_daz_bits(c, mxcsr_state.mxcsr);
@@ -2092,6 +2589,7 @@ u64 Model::z__f16_fmsub(u64 a, u64 b, u64 c) {
 }
 
 u64 Model::z__f16_fnmadd(u64 a, u64 b, u64 c) {
+  RAISE_FP(soft_fma_flags(a, b, c, true, false, FMT16, GUEST_MXCSR));
   a = f16_daz_bits(a, mxcsr_state.mxcsr);
   b = f16_daz_bits(b, mxcsr_state.mxcsr);
   c = f16_daz_bits(c, mxcsr_state.mxcsr);
@@ -2105,6 +2603,7 @@ u64 Model::z__f16_fnmadd(u64 a, u64 b, u64 c) {
 }
 
 u64 Model::z__f16_fnmsub(u64 a, u64 b, u64 c) {
+  RAISE_FP(soft_fma_flags(a, b, c, true, true, FMT16, GUEST_MXCSR));
   a = f16_daz_bits(a, mxcsr_state.mxcsr);
   b = f16_daz_bits(b, mxcsr_state.mxcsr);
   c = f16_daz_bits(c, mxcsr_state.mxcsr);
@@ -2118,17 +2617,20 @@ u64 Model::z__f16_fnmsub(u64 a, u64 b, u64 c) {
 }
 
 u64 Model::z__f16_to_f64(u64 a) {
+  RAISE_FP(fp_convert_flags(a, FMT16, FMT64, GUEST_MXCSR, false));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   double d = (double)h; u64 r; memcpy(&r, &d, 8); return r;
 }
 
 u64 Model::z__int32_to_f16(u64 a) {
+  RAISE_FP(int_to_fp_flags((long double)(i32)a, FMT16, GUEST_MXCSR));
   int32_t v; memcpy(&v, &a, 4);
   SYNC_MXCSR_RC();
   _Float16 h = (_Float16)v; u16 r; memcpy(&r, &h, 2); return r;
 }
 
 u64 Model::z__int64_to_f16(u64 a) {
+  RAISE_FP(int_to_fp_flags((long double)(i64)a, FMT16, GUEST_MXCSR));
   int64_t v; memcpy(&v, &a, 8);
   SYNC_MXCSR_RC();
   _Float16 h = (_Float16)v; u16 r; memcpy(&r, &h, 2); return r;
@@ -2136,17 +2638,20 @@ u64 Model::z__int64_to_f16(u64 a) {
 
 // FP16 conversions
 u64 Model::z__f16_to_f32(u64 a) {
+  RAISE_FP(fp_convert_flags(a, FMT16, FMT32, GUEST_MXCSR, false));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   float f = (float)h; u32 r; memcpy(&r, &f, 4); return r;
 }
 
 u64 Model::z__f32_to_f16(u64 a) {
+  RAISE_FP(fp_convert_flags(a, FMT32, FMT16, GUEST_MXCSR));
   float f; memcpy(&f, &a, 4);
   SYNC_MXCSR_RC();
   _Float16 h = (_Float16)f; u16 r; memcpy(&r, &h, 2); return r;
 }
 
 u64 Model::z__f64_to_f16(u64 a) {
+  RAISE_FP(fp_convert_flags(a, FMT64, FMT16, GUEST_MXCSR));
   double d; memcpy(&d, &a, 8);
   SYNC_MXCSR_RC();
   _Float16 h = (_Float16)d; u16 r; memcpy(&r, &h, 2); return r;
@@ -2186,6 +2691,7 @@ static inline u64 f16_uint64_result(float rounded) {
 }
 
 u64 Model::z__f16_to_int32(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT16, false, -2147483648.0L, 2147483648.0L, GUEST_MXCSR));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   SYNC_MXCSR_RC();
   float f = (float)h;
@@ -2193,6 +2699,7 @@ u64 Model::z__f16_to_int32(u64 a) {
 }
 
 u64 Model::z__f16_to_int64(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT16, false, -9223372036854775808.0L, 9223372036854775808.0L, GUEST_MXCSR));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   SYNC_MXCSR_RC();
   float f = (float)h;
@@ -2200,18 +2707,21 @@ u64 Model::z__f16_to_int64(u64 a) {
 }
 
 u64 Model::z__f16_to_int32_trunc(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT16, true, -2147483648.0L, 2147483648.0L, GUEST_MXCSR));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   float f = (float)h;
   return f16_int32_result(truncf(f));
 }
 
 u64 Model::z__f16_to_int64_trunc(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT16, true, -9223372036854775808.0L, 9223372036854775808.0L, GUEST_MXCSR));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   float f = (float)h;
   return f16_int64_result(truncf(f));
 }
 
 u64 Model::z__f16_to_uint32(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT16, false, 0, 4294967296.0L, GUEST_MXCSR));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   SYNC_MXCSR_RC();
   float f = (float)h;
@@ -2219,6 +2729,7 @@ u64 Model::z__f16_to_uint32(u64 a) {
 }
 
 u64 Model::z__f16_to_uint64(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT16, false, 0, 18446744073709551616.0L, GUEST_MXCSR));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   SYNC_MXCSR_RC();
   float f = (float)h;
@@ -2226,24 +2737,28 @@ u64 Model::z__f16_to_uint64(u64 a) {
 }
 
 u64 Model::z__f16_to_uint32_trunc(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT16, true, 0, 4294967296.0L, GUEST_MXCSR));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   float f = (float)h;
   return f16_uint32_result(truncf(f));
 }
 
 u64 Model::z__f16_to_uint64_trunc(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT16, true, 0, 18446744073709551616.0L, GUEST_MXCSR));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   float f = (float)h;
   return f16_uint64_result(truncf(f));
 }
 
 u64 Model::z__uint32_to_f16(u64 a) {
+  RAISE_FP(int_to_fp_flags((long double)(u32)a, FMT16, GUEST_MXCSR));
   uint32_t v = (uint32_t)a;
   SYNC_MXCSR_RC();
   _Float16 h = (_Float16)v; u16 r; memcpy(&r, &h, 2); return r;
 }
 
 u64 Model::z__uint64_to_f16(u64 a) {
+  RAISE_FP(int_to_fp_flags((long double)(u64)a, FMT16, GUEST_MXCSR));
   uint64_t v = (uint64_t)a;
   SYNC_MXCSR_RC();
   _Float16 h = (_Float16)v; u16 r; memcpy(&r, &h, 2); return r;
@@ -2259,6 +2774,7 @@ static inline u64 f16_int16_result(float rounded) {
 }
 
 u64 Model::z__f16_to_int16(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT16, false, -32768, 32768, GUEST_MXCSR));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   SYNC_MXCSR_RC();
   float f = (float)h;
@@ -2266,12 +2782,14 @@ u64 Model::z__f16_to_int16(u64 a) {
 }
 
 u64 Model::z__f16_to_int16_trunc(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT16, true, -32768, 32768, GUEST_MXCSR));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   float f = (float)h;
   return f16_int16_result(truncf(f));
 }
 
 u64 Model::z__int16_to_f16(u64 a) {
+  RAISE_FP(int_to_fp_flags((long double)(int16_t)(u16)a, FMT16, GUEST_MXCSR));
   int16_t v = (int16_t)(u16)a;
   SYNC_MXCSR_RC();
   _Float16 h = (_Float16)v; u16 r; memcpy(&r, &h, 2); return r;
@@ -2287,6 +2805,7 @@ static inline u64 f16_uint16_result(float rounded) {
 }
 
 u64 Model::z__f16_to_uint16(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT16, false, 0, 65536, GUEST_MXCSR));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   SYNC_MXCSR_RC();
   float f = (float)h;
@@ -2294,12 +2813,14 @@ u64 Model::z__f16_to_uint16(u64 a) {
 }
 
 u64 Model::z__f16_to_uint16_trunc(u64 a) {
+  RAISE_FP(fp_to_int_range_flags(a, FMT16, true, 0, 65536, GUEST_MXCSR));
   _Float16 h; u16 ua = (u16)a; memcpy(&h, &ua, 2);
   float f = (float)h;
   return f16_uint16_result(truncf(f));
 }
 
 u64 Model::z__uint16_to_f16(u64 a) {
+  RAISE_FP(int_to_fp_flags((long double)(u16)a, FMT16, GUEST_MXCSR));
   uint16_t v = (uint16_t)a;
   SYNC_MXCSR_RC();
   _Float16 h = (_Float16)v; u16 r; memcpy(&r, &h, 2); return r;
@@ -2307,6 +2828,7 @@ u64 Model::z__uint16_to_f16(u64 a) {
 
 // FP16 special operations
 u64 Model::z__f16_scalef(u64 a, u64 b) {
+  RAISE_FP(scalef_flags(a, b, FMT16, GUEST_MXCSR));
   _Float16 ha, hb; u16 ua = (u16)a, ub = (u16)b;
   memcpy(&ha, &ua, 2); memcpy(&hb, &ub, 2);
   float fa = (float)ha, fb = (float)hb;
@@ -2318,6 +2840,11 @@ u64 Model::z__f16_scalef(u64 a, u64 b) {
 }
 
 u64 Model::z__f16_getexp(u64 a) {
+  {
+    u32 flags = 0;
+    fp_operand_flags({a}, FMT16, GUEST_MXCSR, &flags);
+    RAISE_FP(flags);
+  }
   u16 ua = (u16)a;
   _Float16 ha; memcpy(&ha, &ua, 2);
   float fa = (float)ha;
@@ -2373,6 +2900,7 @@ static inline float f16_round_scaled(float fa, u64 imm, u32 mxcsr) {
 }
 
 u64 Model::z__f16_rndscale(u64 a, u64 imm) {
+  RAISE_FP(round_flags(a, imm, FMT16, GUEST_MXCSR));
   _Float16 ha; u16 ua = (u16)a; memcpy(&ha, &ua, 2);
   float fa = (float)ha;
   float fr = f16_round_scaled(fa, imm, mxcsr_state.mxcsr);
@@ -2386,6 +2914,7 @@ u64 Model::z__f16_rndscale(u64 a, u64 imm) {
 // then set to the bias, or to bias-1 by the normalization interval
 // (01: odd unbiased exponent, 10: always, 11: fraction MSB set).
 u64 Model::z__f16_getmant(u64 a, u64 imm) {
+  RAISE_FP(getmant_flags(a, imm, FMT16, GUEST_MXCSR));
   const int bias = 15;
   u16 ua = (u16)a;
   unsigned sign = (ua >> 15) & 1;
@@ -2428,6 +2957,7 @@ u64 Model::z__f16_getmant(u64 a, u64 imm) {
 // imm8[2]; DEST := src - round(2^m * src) / 2^m, the same imm8 layout as
 // VRNDSCALEPH.
 u64 Model::z__f16_reduce(u64 a, u64 imm) {
+  RAISE_FP(round_flags(a, imm, FMT16, GUEST_MXCSR));
   _Float16 ha; u16 ua = (u16)a; memcpy(&ha, &ua, 2);
   float fa = (float)ha;
   float rounded = f16_round_scaled(fa, imm, mxcsr_state.mxcsr);

@@ -61,22 +61,35 @@ function eval_fp_predicate(r, pred) = {
   }
 }
 
+// Whether compare predicate pred (0-31) signals on a QNaN operand: the _S
+// predicates, LT/LE/NLT/NLE/NGE/NGT/GE/GT_OS/US and EQ/NEQ/ORD/UNORD_S/
+// FALSE/TRUE_OS (SDM Vol.2A CMPPS Table 3-1).
+val cmp_pred_signals : range(0, 31) -> bool
+function cmp_pred_signals(pred) = {
+  let p : bits(5) = to_bits(5, pred);
+  (p[0] ^ p[1] ^ p[4]) == bitone
+}
+
 // SSE CMPPS/CMPPD: returns full-width mask (all-ones or all-zeros per element)
 val cmp_pred : forall 'n, 'n in {32, 64}. (bits('n), bits('n), bits(5)) -> bits('n)
-function cmp_pred(a, b, pred) =
+function cmp_pred(a, b, pred) = {
+  let sig = cmp_pred_signals(unsigned(pred));
   match('n) {
-    32 => sign_extend(eval_fp_predicate(fp_compare(a, b), pred[3..0])),
-    64 => sign_extend(eval_fp_predicate(fp_compare(a, b), pred[3..0])),
+    32 => sign_extend(eval_fp_predicate(fp_compare_sig(a, b, sig), pred[3..0])),
+    64 => sign_extend(eval_fp_predicate(fp_compare_sig(a, b, sig), pred[3..0])),
   }
+}
 
 // EVEX VCMPPS/VCMPPD: returns 1 bit per element (for kmask)
-// pred[3:0] selects comparison; pred[4] only affects signaling (not modeled).
+// pred[3:0] selects comparison; pred[4] only affects signaling.
 val cmp_pred5 : forall 'n, 'n in {32, 64}. (bits('n), bits('n), range(0, 31)) -> bit
-function cmp_pred5(a, b, pred) =
+function cmp_pred5(a, b, pred) = {
+  let sig = cmp_pred_signals(pred);
   match 'n {
-    32 => eval_fp_predicate(fp_compare(a, b), to_bits(4, pred % 16)),
-    64 => eval_fp_predicate(fp_compare(a, b), to_bits(4, pred % 16)),
+    32 => eval_fp_predicate(fp_compare_sig(a, b, sig), to_bits(4, pred % 16)),
+    64 => eval_fp_predicate(fp_compare_sig(a, b, sig), to_bits(4, pred % 16)),
   }
+}
 
 // Packed FP compare with predicate: element-wise CMPPS/CMPPD
 val packed_cmp_pred : forall 'vl 'eb, 'vl in {128, 256} & 'eb in {32, 64}.
@@ -84,6 +97,7 @@ val packed_cmp_pred : forall 'vl 'eb, 'vl in {128, 256} & 'eb in {32, 64}.
 function packed_cmp_pred(eb, a, b, pred) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 'eb - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 'eb;
     r[(lo + 'eb - 1)..lo] = cmp_pred(velem('eb, a, i), velem('eb, b, i), pred)
   };
@@ -404,8 +418,8 @@ function dispatch_2byte_sse_fp(op, pfx) = {
       let xreg = modrm_xreg(modrm, pfx);
       let src = modrm_xrm(modrm, pfx);
       if mp == MP_NONE
-      then set_eflags_fp_compare(read_simd(128, xreg)[31..0] : dword, decode_scalar_src(src))
-      else set_eflags_fp_compare(read_simd(128, xreg)[63..0] : qword, decode_scalar_src(src))
+      then set_eflags_fp_compare(read_simd(128, xreg)[31..0] : dword, decode_scalar_src(src), false)
+      else set_eflags_fp_compare(read_simd(128, xreg)[63..0] : qword, decode_scalar_src(src), false)
     },
     // 0F 2F: COMISS/COMISD
     47 => {
@@ -414,8 +428,8 @@ function dispatch_2byte_sse_fp(op, pfx) = {
       let xreg = modrm_xreg(modrm, pfx);
       let src = modrm_xrm(modrm, pfx);
       if mp == MP_NONE
-      then set_eflags_fp_compare(read_simd(128, xreg)[31..0] : dword, decode_scalar_src(src))
-      else set_eflags_fp_compare(read_simd(128, xreg)[63..0] : qword, decode_scalar_src(src))
+      then set_eflags_fp_compare(read_simd(128, xreg)[31..0] : dword, decode_scalar_src(src), true)
+      else set_eflags_fp_compare(read_simd(128, xreg)[63..0] : qword, decode_scalar_src(src), true)
     },
     // 0F 50: MOVMSKPS/MOVMSKPD
     80 => {

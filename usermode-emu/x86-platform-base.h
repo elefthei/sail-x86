@@ -5,6 +5,9 @@
 
 struct MXCSRState {
   u32 mxcsr = 0x1F80;
+  // SIMD floating-point exception flags (MXCSR bits 5:0) raised by the FP
+  // externs since the model last took them (__simd_fp_take_flags).
+  u32 raised = 0;
 };
 
 class X86PlatformBase {

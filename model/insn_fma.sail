@@ -8,6 +8,7 @@ val avx_fmaddsub : forall 'vl 'eb, 'vl in {128, 256, 512} & 'eb in {16, 32, 64}.
 function avx_fmaddsub(eb, a, b, c) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 'eb - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 'eb;
     let ae = velem('eb, a, i);
     let be = velem('eb, b, i);
@@ -24,6 +25,7 @@ val avx_fmsubadd : forall 'vl 'eb, 'vl in {128, 256, 512} & 'eb in {16, 32, 64}.
 function avx_fmsubadd(eb, a, b, c) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 'eb - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 'eb;
     let ae = velem('eb, a, i);
     let be = velem('eb, b, i);

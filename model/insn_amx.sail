@@ -352,6 +352,8 @@ function exec_tdpbf16ps(dst, src1, src2) = {
   foreach (r from m_rows to 15) {
     TMM[16 * dst + r] = zeros()
   };
+  // TDPBF16PS neither consults nor updates MXCSR.
+  simd_fp_discard();
   __ldmxcsr(saved_mxcsr);
   tilecfg_start_row = 0x00
 }

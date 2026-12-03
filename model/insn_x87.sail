@@ -186,7 +186,7 @@ function x87_check_second_result() =
 val x87_compare_eflags : int -> unit
 function x87_compare_eflags(sti) = {
   OF = 0b0; SF = 0b0; AF = 0b0;
-  set_eflags_fp_compare(x87_operand(0), x87_operand(sti))
+  set_eflags_fp_compare(x87_operand(0), x87_operand(sti), false)
 }
 
 // Write a computed result to ST(i): the indefinite after a masked stack

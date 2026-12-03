@@ -62,6 +62,9 @@ val __port_out32 : (word, dword) -> unit
 
 val __ldmxcsr : dword -> unit
 val __stmxcsr : unit -> dword
+// Returns and clears the SIMD FP exception flags (MXCSR bits 5:0 layout)
+// raised by the FP externs since the last call (simd_fp_exceptions.sail).
+val __simd_fp_take_flags : unit -> bits(6)
 
 // =========================================================================
 // FP enums

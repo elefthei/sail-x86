@@ -80,7 +80,7 @@ function vpternlog(a, b, c, imm) = {
 // KADD -- Add Mask Registers
 val cmp_pred5_f16 : (word, word, range(0, 31)) -> bit
 function cmp_pred5_f16(a, b, pred) = {
-  let r = fp_compare(a, b);
+  let r = fp_compare_sig(a, b, cmp_pred_signals(pred));
   let unord : bit = match r { FP_UNORDERED => 0b1, _ => 0b0 };
   let eq : bit = match r { FP_EQ => 0b1, _ => 0b0 };
   let lt : bit = match r { FP_LT => 0b1, _ => 0b0 };
@@ -128,6 +128,7 @@ val avx_vcmpph_kmask : forall 'vl, 'vl in {128, 256, 512}.
 function avx_vcmpph_kmask(a, b, pred) = {
   var r : qword = zeros();
   foreach (i from 0 to ('vl / 16 - 1)) {
+    simd_fp_set_lane(i);
     r[i] = cmp_pred5_f16(velem(16, a, i), velem(16, b, i), pred);
   };
   r
@@ -305,6 +306,7 @@ val avx_vrndscale : forall 'vl 'eb, 'vl in {128, 256, 512} & 'eb in {16, 32, 64}
 function avx_vrndscale(eb, src, imm) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 'eb - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 'eb;
     r[(lo + 'eb - 1)..lo] = fp_rndscale(velem('eb, src, i), imm)
   };
@@ -318,6 +320,7 @@ val avx_vgetmant : forall 'vl 'eb, 'vl in {128, 256, 512} & 'eb in {16, 32, 64}.
 function avx_vgetmant(eb, src, imm) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 'eb - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 'eb;
     r[(lo + 'eb - 1)..lo] = fp_getmant(velem('eb, src, i), imm)
   };
@@ -331,6 +334,7 @@ val avx_vreduce : forall 'vl 'eb, 'vl in {128, 256, 512} & 'eb in {16, 32, 64}.
 function avx_vreduce(eb, src, imm) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 'eb - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 'eb;
     r[(lo + 'eb - 1)..lo] = fp_reduce(velem('eb, src, i), imm)
   };
@@ -344,6 +348,7 @@ val avx_vfixupimm : forall 'vl 'eb, 'vl in {128, 256, 512} & 'eb in {32, 64}.
 function avx_vfixupimm(eb, dst, src1, src2, imm) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 'eb - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 'eb;
     r[(lo + 'eb - 1)..lo] = match eb {
       32 => fp_fixupimm(velem(32, dst, i), velem(32, src1, i), velem(32, src2, i), imm),
@@ -395,6 +400,7 @@ val avx_vrange : forall 'vl 'eb, 'vl in {128, 256, 512} & 'eb in {32, 64}.
 function avx_vrange(eb, src1, src2, imm) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 'eb - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 'eb;
     r[(lo + 'eb - 1)..lo] = avx_range_elem(velem('eb, src1, i), velem('eb, src2, i), imm)
   };

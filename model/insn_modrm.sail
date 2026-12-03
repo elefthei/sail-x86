@@ -241,6 +241,9 @@ function modrm_rm_evex(modrm, pfx, disp_n) = {
   let rm_raw : bits(3) = modrm[2..0];
 
   if modbits == 3 then {
+    // EVEX.b on a register operand selects {sae} or {er}, which suppress
+    // all SIMD FP exceptions.
+    if pfx.evex_b then simd_fp_sae = true;
     RM_reg(struct { gpr_idx = unsigned(pfx.rex_b @ rm_raw), has_rex = pfx.has_rex })
   } else if modbits == 0 & rm_raw == 0b101 then {
     let disp : qword = sign_extend(fetch(4));

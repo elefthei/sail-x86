@@ -76,6 +76,7 @@ val packed_unop : forall 'vl 'eb, 'vl in {64, 128, 256, 512} & 'eb in {8, 16, 32
 function packed_unop(op, eb, a) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 'eb - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 'eb;
     r[(lo + 'eb - 1)..lo] = packed_unary_elem(op, velem('eb, a, i))
   };
@@ -221,6 +222,7 @@ val packed_binop : forall 'vl 'eb, 'vl in {64, 128, 256, 512} & 'eb in {8, 16, 3
 function packed_binop(op, eb, a, b) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 'eb - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 'eb;
     r[(lo + 'eb - 1)..lo] = packed_elem_op(op, velem('eb, a, i), velem('eb, b, i))
   };
@@ -459,6 +461,7 @@ val packed_ternop : forall 'vl 'eb, 'vl in {128, 256, 512} & 'eb in {8, 16, 32, 
 function packed_ternop(op, eb, a, b, c) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 'eb - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 'eb;
     r[(lo + 'eb - 1)..lo] = packed_ternary_elem(op, velem('eb, a, i), velem('eb, b, i), velem('eb, c, i))
   };
@@ -709,9 +712,20 @@ function packed_compress_mem(eb, addr, src, mask) = {
 // Sets ZF/PF/CF from comparison result, clears OF/SF/AF.
 // =========================================================================
 
-val set_eflags_fp_compare : forall 'n, 'n in {16, 32, 64, 80}. (bits('n), bits('n)) -> unit
-function set_eflags_fp_compare(a, b) = {
-  match fp_compare(a, b) {
+// An FP compare that signals (COMIS*, the _S compare predicates) raises IE
+// for a QNaN operand too; the externs report IE for an SNaN only
+// (SDM Vol.1 §11.5.2.1).
+val fp_compare_sig : forall 'n, 'n in {16, 32, 64, 80}. (bits('n), bits('n), bool) -> FPCompareResult
+function fp_compare_sig(a, b, signaling) = {
+  let r = fp_compare(a, b);
+  if signaling & r == FP_UNORDERED then simd_fp_raise(0b000001);
+  r
+}
+
+// signaling: COMIS* (true) or UCOMIS* (false); x87 passes false.
+val set_eflags_fp_compare : forall 'n, 'n in {16, 32, 64, 80}. (bits('n), bits('n), bool) -> unit
+function set_eflags_fp_compare(a, b, signaling) = {
+  match fp_compare_sig(a, b, signaling) {
     FP_UNORDERED => { ZF = 0b1; PF = 0b1; CF = 0b1 },
     FP_GT        => { ZF = 0b0; PF = 0b0; CF = 0b0 },
     FP_LT        => { ZF = 0b0; PF = 0b0; CF = 0b1 },

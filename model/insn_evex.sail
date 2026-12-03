@@ -240,6 +240,8 @@ val evex_write_scalar : forall 'eb, 'eb in {16, 32, 64}.
   (simd_idx, xmmword, Prefixes, int('eb)) -> unit
 function evex_write_scalar(dst, result, pfx, eb) = {
   let mask_bit : bit = evex_kmask64(pfx)[0];
+  // A masked-off scalar element raises no exceptions.
+  if mask_bit == bitzero then simd_fp_discard();
   let merge : bits('eb) = blend(read_simd(128, dst)[('eb - 1)..0], zeros(), pfx.evex_z);
   let lo : bits('eb) = blend(merge, result[('eb - 1)..0], mask_bit);
   write_simd(128, dst, result[127..'eb] @ lo)
@@ -312,6 +314,7 @@ val evex_begin_rc : (Prefixes, bool) -> (range(0, 3), dword)
 function evex_begin_rc(pfx, is_reg) = {
   let saved = __stmxcsr();
   if pfx.evex_b & is_reg then {
+    simd_fp_sae = true;
     // LL encodes rounding control; override MXCSR RC (bits 14:13)
     __ldmxcsr((saved & 0xFFFF9FFF) | to_bits(32, pfx.evex_ll * 8192));
     (2, saved)  // force 512-bit vector length
@@ -327,8 +330,10 @@ function evex_begin_rc_xrm(pfx, src) = {
   evex_begin_rc(pfx, is_reg)
 }
 
+// Restores only the rounding control: the instruction's exception flags
+// are committed to MXCSR at its end (simd_fp_end).
 val evex_end_rc : dword -> unit
-function evex_end_rc(saved) = __ldmxcsr(saved)
+function evex_end_rc(saved) = __ldmxcsr((__stmxcsr() & 0xFFFF9FFF) | (saved & 0x00006000))
 
 // EVEX dispatch helpers — absorb common modrm + mask + write pattern
 

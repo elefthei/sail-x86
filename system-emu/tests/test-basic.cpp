@@ -3054,6 +3054,116 @@ TEST(cmpxchg32_register_destination) {
   }
 }
 
+static void set_xmm(x86::Model &model, int reg, u64 lo, u64 hi = 0) {
+  u64 v[8] = {lo, hi, 0, 0, 0, 0, 0, 0};
+  lbits value;
+  CREATE(lbits)(&value);
+  x86::bytes_to_bits(&value, reinterpret_cast<const u8 *>(v), 64, 512);
+  COPY(lbits)(&model.zZMM.data[reg], value);
+  KILL(lbits)(&value);
+}
+
+static u64 get_xmm_lo(x86::Model &model, int reg) {
+  u64 v[8];
+  x86::bits_to_bytes(model.zZMM.data[reg], reinterpret_cast<u8 *>(v), 64);
+  return v[0];
+}
+
+static constexpr u64 F64_ONE = 0x3FF0000000000000ULL;
+static constexpr u64 F64_THREE = 0x4008000000000000ULL;
+static constexpr u64 F64_MAX = 0x7FEFFFFFFFFFFFFFULL;
+static constexpr u64 F64_MIN_NORMAL = 0x0010000000000000ULL;
+static constexpr u64 F64_DENORMAL = 0x0000000000000001ULL;
+static constexpr u64 F64_THIRD = 0x3FD5555555555555ULL;
+
+TEST(sse_mxcsr_exception_flags) {
+  // The SSE arithmetic sets the MXCSR exception flags (shina-lab/sail-x86#2).
+  struct Case { u8 op; u64 a, b; u32 mxcsr; } cases[] = {
+    {0x5E, F64_ONE, 0, 0x1F84},                  // DIVSD 1/0: ZE
+    {0x5E, 0, 0, 0x1F81},                        // DIVSD 0/0: IE
+    {0x5E, F64_ONE, F64_THREE, 0x1FA0},          // DIVSD 1/3: PE
+    {0x59, F64_MAX, F64_MAX, 0x1FA8},            // MULSD: OE|PE
+    {0x59, F64_MIN_NORMAL, F64_THIRD, 0x1FB0},   // MULSD: UE|PE
+    {0x58, F64_DENORMAL, 0, 0x1F82},             // ADDSD: DE
+  };
+  for (const Case &c : cases) {
+    x86::Model model;
+    init_model(model);
+    set_xmm(model, 0, c.a);
+    set_xmm(model, 1, c.b);
+    u8 code[] = {0xF2, 0x0F, c.op, 0xC1, 0xF4};
+    ASSERT_EQ(run_code(model, 0x100000, code, sizeof(code)), RUN_HALTED);
+    ASSERT_EQ(model.mxcsr_state.mxcsr, c.mxcsr);
+    model.model_fini();
+  }
+}
+
+TEST(sse_unmasked_exception_xm) {
+  // An unmasked exception leaves the destination unaltered and raises #XM,
+  // or #UD when CR4.OSXMMEXCPT is clear.
+  for (bool osxmmexcpt : {true, false}) {
+    x86::Model model;
+    init_model(model);
+    if (osxmmexcpt) model.zCR4 |= 1UL << 10;
+    model.mxcsr_state.mxcsr = 0x1F80 & ~0x200;  // unmask ZE
+    set_xmm(model, 0, F64_ONE);
+    set_xmm(model, 1, 0);
+    u8 code[] = {0xF2, 0x0F, 0x5E, 0xC1, 0xF4};  // DIVSD XMM0, XMM1
+    ASSERT_EQ(run_code(model, 0x100000, code, sizeof(code)), RUN_FAULTED);
+    ASSERT_EQ((u64)model.zfault_vector, osxmmexcpt ? 19UL : 6UL);
+    ASSERT_EQ(get_xmm_lo(model, 0), F64_ONE);
+    ASSERT_EQ(model.mxcsr_state.mxcsr, 0x1D84U);
+    model.model_fini();
+  }
+}
+
+TEST(sse_comis_signals_qnan) {
+  // COMISS raises IE for a QNaN operand, UCOMISS only for an SNaN.
+  for (bool signaling : {true, false}) {
+    x86::Model model;
+    init_model(model);
+    set_xmm(model, 0, 0x7FC00000);  // QNaN
+    set_xmm(model, 1, 0x3F800000);
+    u8 code[] = {0x0F, (u8)(signaling ? 0x2F : 0x2E), 0xC1, 0xF4};
+    ASSERT_EQ(run_code(model, 0x100000, code, sizeof(code)), RUN_HALTED);
+    ASSERT_EQ(model.mxcsr_state.mxcsr, signaling ? 0x1F81U : 0x1F80U);
+    model.model_fini();
+  }
+}
+
+static void enable_avx512(x86::Model &model) {
+  model.zCR4 |= 1UL << 18;  // OSXSAVE
+  model.zXCR0 = 0xE7;       // x87, SSE, AVX, opmask, ZMM_Hi256, Hi16_ZMM
+}
+
+TEST(evex_masked_lane_and_sae_suppress_flags) {
+  // VDIVPS XMM0{k1}, XMM1, XMM2 with 1/0 in lane 1: a masked-off lane
+  // raises nothing.
+  for (u64 k : {1UL, 3UL}) {
+    x86::Model model;
+    init_model(model);
+    enable_avx512(model);
+    set_xmm(model, 1, 0x3F8000003F800000ULL);
+    set_xmm(model, 2, 0x000000003F800000ULL);
+    model.zKREG.data[1] = k;
+    u8 code[] = {0x62, 0xF1, 0x74, 0x09, 0x5E, 0xC2, 0xF4};
+    ASSERT_EQ(run_code(model, 0x100000, code, sizeof(code)), RUN_HALTED);
+    ASSERT_EQ(model.mxcsr_state.mxcsr, k == 3 ? 0x1F84U : 0x1F80U);
+    model.model_fini();
+  }
+  // VDIVSS XMM0, XMM1, XMM2 {rn-sae}: 1/0 raises nothing.
+  x86::Model model;
+  init_model(model);
+  enable_avx512(model);
+  set_xmm(model, 1, 0x3F800000);
+  set_xmm(model, 2, 0);
+  u8 code[] = {0x62, 0xF1, 0x76, 0x18, 0x5E, 0xC2, 0xF4};
+  ASSERT_EQ(run_code(model, 0x100000, code, sizeof(code)), RUN_HALTED);
+  ASSERT_EQ(model.mxcsr_state.mxcsr, 0x1F80U);
+  ASSERT_EQ(get_xmm_lo(model, 0) & 0xFFFFFFFF, 0x7F800000ULL);
+  model.model_fini();
+}
+
 // =========================================================================
 
 TEST(sse_shuffle_rip_relative_immediate) {
@@ -3447,6 +3557,10 @@ int main() {
   run_test_push_seg_ud_in_64bit();
   run_test_rcl_rcr_count_multiple_of_width_plus_one();
   run_test_cmpxchg32_register_destination();
+  run_test_sse_mxcsr_exception_flags();
+  run_test_sse_unmasked_exception_xm();
+  run_test_sse_comis_signals_qnan();
+  run_test_evex_masked_lane_and_sae_suppress_flags();
 
   printf("\n%d passed, %d failed\n", tests_passed, tests_failed);
   return tests_failed > 0 ? 1 : 0;

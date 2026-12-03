@@ -76,10 +76,13 @@ function step_execute(saved_rsp, saved_rflags) =
     if cur_mode == Virtual8086Mode & CR4[0] == bitone &
        VIF == bitone & VIP == bitone then raise_GP0();
     // Decode and execute one instruction
+    simd_fp_begin();
     decode_execute();
+    simd_fp_end();
     0
   } catch {
     Fault(vec, err) => {
+      simd_fp_abort();
       // The delivery of the fault is not part of a locked access.
       locked_insn = false;
       GPR[RSP] = saved_rsp;
@@ -122,6 +125,7 @@ function step_execute(saved_rsp, saved_rflags) =
     // VMX: VM exit from VMX non-root operation.
     // Save guest state, load host state, record exit info.
     VMExit(reason, qual) => {
+      simd_fp_abort();
       locked_insn = false;
       complete_vm_exit(reason, qual);
       2

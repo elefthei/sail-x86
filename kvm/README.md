@@ -67,9 +67,11 @@ instructions leave undefined: `flags_mask` for RFLAGS, and `data_undefined`
 for bits it stores to the data page, such as an x87 status word with
 undefined condition codes in an FSAVE image.
 
-Two parts of the state are left out because the Sail model does not define
-them. Floating-point arithmetic is supplied by externs, so the MXCSR exception
-flags (bits 5:0) are not compared. For the x87 state, the harness compares the
+Two parts of the state are left out. The MXCSR exception flags (bits 5:0),
+which the model sets from the flags its floating-point externs report, are
+not compared yet: that reporting has not been checked against hardware for
+every instruction (the F16C, VGETMANT, VFIXUPIMM and VREDUCE corner cases
+in particular). For the x87 state, the harness compares the
 control word, TOP, the tags, and the contents of the valid registers; the rest
 of the status word holds the externs' exception flags and condition codes that
 many instructions leave undefined.

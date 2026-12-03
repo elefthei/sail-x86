@@ -141,6 +141,7 @@ val avx_vcmpps_kmask : forall 'vl, 'vl in {128, 256, 512}.
 function avx_vcmpps_kmask(vl, a, b, pred) = {
   var r : qword = zeros();
   foreach (i from 0 to ('vl / 32 - 1)) {
+    simd_fp_set_lane(i);
     r[i] = cmp_pred5(velem(32, a, i), velem(32, b, i), pred)
   };
   r
@@ -151,6 +152,7 @@ val avx_vcmppd_kmask : forall 'vl, 'vl in {128, 256, 512}.
 function avx_vcmppd_kmask(vl, a, b, pred) = {
   var r : qword = zeros();
   foreach (i from 0 to ('vl / 64 - 1)) {
+    simd_fp_set_lane(i);
     r[i] = cmp_pred5(velem(64, a, i), velem(64, b, i), pred)
   };
   r
@@ -178,6 +180,7 @@ val packed_widen_32_64 : forall 'n, 'n in {2, 4, 8}. (Widen32to64, int('n), bits
 function packed_widen_32_64(op, n, src) = {
   var r : bits('n * 64) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 64;
     r[(lo + 63)..lo] = widen32to64_elem(op, velem(32, src, i))
   };
@@ -204,6 +207,7 @@ val packed_narrow_64_32 : forall 'n, 'n in {2, 4, 8}. (Narrow64to32, int('n), bi
 function packed_narrow_64_32(op, n, src) = {
   var r : bits('n * 32) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 32;
     r[(lo + 31)..lo] = narrow64to32_elem(op, velem(64, src, i))
   };
@@ -734,11 +738,11 @@ function dispatch_evex_fp(op, pfx) = {
     match mp {
       MP_NONE => {
         let src = modrm_xrm_evex(modrm, pfx, 4);
-        set_eflags_fp_compare(read_simd(128, dst)[31..0] : dword, decode_scalar_src(src))
+        set_eflags_fp_compare(read_simd(128, dst)[31..0] : dword, decode_scalar_src(src), false)
       },
       MP_66 => {
         let src = modrm_xrm_evex(modrm, pfx, 8);
-        set_eflags_fp_compare(read_simd(128, dst)[63..0] : qword, decode_scalar_src(src))
+        set_eflags_fp_compare(read_simd(128, dst)[63..0] : qword, decode_scalar_src(src), false)
       },
       _ => raise_UD(),
     }
@@ -751,11 +755,11 @@ function dispatch_evex_fp(op, pfx) = {
     match mp {
       MP_NONE => {
         let src = modrm_xrm_evex(modrm, pfx, 4);
-        set_eflags_fp_compare(read_simd(128, dst)[31..0] : dword, decode_scalar_src(src))
+        set_eflags_fp_compare(read_simd(128, dst)[31..0] : dword, decode_scalar_src(src), true)
       },
       MP_66 => {
         let src = modrm_xrm_evex(modrm, pfx, 8);
-        set_eflags_fp_compare(read_simd(128, dst)[63..0] : qword, decode_scalar_src(src))
+        set_eflags_fp_compare(read_simd(128, dst)[63..0] : qword, decode_scalar_src(src), true)
       },
       _ => raise_UD(),
     }

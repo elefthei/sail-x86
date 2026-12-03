@@ -42,6 +42,7 @@ val avx_cvtph2dq : forall 'n, 'n in {4, 8, 16}. (int('n), bits('n * 16)) -> bits
 function avx_cvtph2dq(n, src) = {
   var r : bits('n * 32) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 32;
     r[(lo + 31)..lo] = __f16_to_int32(velem(16, src, i))
   };
@@ -52,6 +53,7 @@ val avx_cvttph2dq : forall 'n, 'n in {4, 8, 16}. (int('n), bits('n * 16)) -> bit
 function avx_cvttph2dq(n, src) = {
   var r : bits('n * 32) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 32;
     r[(lo + 31)..lo] = __f16_to_int32_trunc(velem(16, src, i))
   };
@@ -62,6 +64,7 @@ val avx_cvtph2udq : forall 'n, 'n in {4, 8, 16}. (int('n), bits('n * 16)) -> bit
 function avx_cvtph2udq(n, src) = {
   var r : bits('n * 32) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 32;
     r[(lo + 31)..lo] = __f16_to_uint32(velem(16, src, i))
   };
@@ -72,6 +75,7 @@ val avx_cvttph2udq : forall 'n, 'n in {4, 8, 16}. (int('n), bits('n * 16)) -> bi
 function avx_cvttph2udq(n, src) = {
   var r : bits('n * 32) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 32;
     r[(lo + 31)..lo] = __f16_to_uint32_trunc(velem(16, src, i))
   };
@@ -82,6 +86,7 @@ val avx_cvtph2qq : forall 'n, 'n in {2, 4, 8}. (int('n), bits('n * 16)) -> bits(
 function avx_cvtph2qq(n, src) = {
   var r : bits('n * 64) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 64;
     r[(lo + 63)..lo] = __f16_to_int64(velem(16, src, i))
   };
@@ -92,6 +97,7 @@ val avx_cvttph2qq : forall 'n, 'n in {2, 4, 8}. (int('n), bits('n * 16)) -> bits
 function avx_cvttph2qq(n, src) = {
   var r : bits('n * 64) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 64;
     r[(lo + 63)..lo] = __f16_to_int64_trunc(velem(16, src, i))
   };
@@ -102,6 +108,7 @@ val avx_cvtph2uqq : forall 'n, 'n in {2, 4, 8}. (int('n), bits('n * 16)) -> bits
 function avx_cvtph2uqq(n, src) = {
   var r : bits('n * 64) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 64;
     r[(lo + 63)..lo] = __f16_to_uint64(velem(16, src, i))
   };
@@ -112,6 +119,7 @@ val avx_cvttph2uqq : forall 'n, 'n in {2, 4, 8}. (int('n), bits('n * 16)) -> bit
 function avx_cvttph2uqq(n, src) = {
   var r : bits('n * 64) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 64;
     r[(lo + 63)..lo] = __f16_to_uint64_trunc(velem(16, src, i))
   };
@@ -122,6 +130,7 @@ val avx_cvtph2pd : forall 'n, 'n in {2, 4, 8}. (int('n), bits('n * 16)) -> bits(
 function avx_cvtph2pd(n, src) = {
   var r : bits('n * 64) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 64;
     r[(lo + 63)..lo] = __f16_to_f64(velem(16, src, i))
   };
@@ -136,6 +145,7 @@ val avx_cvtdq2ph : forall 'n, 'n in {4, 8, 16}. (int('n), bits('n * 32)) -> bits
 function avx_cvtdq2ph(n, src) = {
   var r : bits('n * 16) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 16;
     r[(lo + 15)..lo] = __int32_to_f16(velem(32, src, i))
   };
@@ -146,6 +156,7 @@ val avx_cvtudq2ph : forall 'n, 'n in {4, 8, 16}. (int('n), bits('n * 32)) -> bit
 function avx_cvtudq2ph(n, src) = {
   var r : bits('n * 16) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 16;
     r[(lo + 15)..lo] = __uint32_to_f16(velem(32, src, i))
   };
@@ -156,6 +167,7 @@ val avx_cvtqq2ph : forall 'n, 'n in {2, 4, 8}. (int('n), bits('n * 64)) -> bits(
 function avx_cvtqq2ph(n, src) = {
   var r : bits('n * 16) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 16;
     r[(lo + 15)..lo] = __int64_to_f16(velem(64, src, i))
   };
@@ -166,6 +178,7 @@ val avx_cvtuqq2ph : forall 'n, 'n in {2, 4, 8}. (int('n), bits('n * 64)) -> bits
 function avx_cvtuqq2ph(n, src) = {
   var r : bits('n * 16) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 16;
     r[(lo + 15)..lo] = __uint64_to_f16(velem(64, src, i))
   };
@@ -176,6 +189,7 @@ val avx_cvtph2ps : forall 'n, 'n in {4, 8, 16}. (int('n), bits('n * 16)) -> bits
 function avx_cvtph2ps(n, src) = {
   var r : bits('n * 32) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 32;
     r[(lo + 31)..lo] = __f16_to_f32(velem(16, src, i))
   };
@@ -186,6 +200,7 @@ val avx_cvtps2ph : forall 'n, 'n in {4, 8, 16}. (int('n), bits('n * 32)) -> bits
 function avx_cvtps2ph(n, src) = {
   var r : bits('n * 16) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 16;
     r[(lo + 15)..lo] = __f32_to_f16(velem(32, src, i))
   };
@@ -196,6 +211,7 @@ val avx_cvtpd2ph : forall 'n, 'n in {2, 4, 8}. (int('n), bits('n * 64)) -> bits(
 function avx_cvtpd2ph(n, src) = {
   var r : bits('n * 16) = zeros();
   foreach (i from 0 to ('n - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 16;
     r[(lo + 15)..lo] = __f64_to_f16(velem(64, src, i))
   };
@@ -268,6 +284,7 @@ val cfmaddcph : forall 'vl, 'vl in {128, 256, 512}. (bits('vl), bits('vl), bits(
 function cfmaddcph(src1, src2, acc, conj) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 32 - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 32;
     let (re, im) = cfmaddcph_pair(velem(16, src1, i*2), velem(16, src1, i*2+1), velem(16, src2, i*2), velem(16, src2, i*2+1), velem(16, acc, i*2), velem(16, acc, i*2+1), conj);
     r[(lo + 15)..lo] = re;
@@ -291,6 +308,7 @@ val cfmulcph : forall 'vl, 'vl in {128, 256, 512}. (bits('vl), bits('vl), bool) 
 function cfmulcph(src1, src2, conj) = {
   var r : bits('vl) = zeros();
   foreach (i from 0 to ('vl / 32 - 1)) {
+    simd_fp_set_lane(i);
     let lo = i * 32;
     let (re, im) = cfmulcph_pair(velem(16, src1, i*2), velem(16, src1, i*2+1), velem(16, src2, i*2), velem(16, src2, i*2+1), conj);
     r[(lo + 15)..lo] = re;
@@ -620,7 +638,7 @@ function dispatch_evex_map5(opcode, pfx) = {
       let modrm = fetch(1);
       let src_reg = evex_reg_idx(modrm, pfx);
       let src = modrm_xrm_evex(modrm, pfx, 2);
-      set_eflags_fp_compare(read_simd(128, src_reg)[15..0] : word, decode_scalar_src(16, src))
+      set_eflags_fp_compare(read_simd(128, src_reg)[15..0] : word, decode_scalar_src(16, src), false)
     },
 
     // MAP5 0x2F: VCOMISH (NP) — ordered compare scalar FP16, set EFLAGS
@@ -629,7 +647,7 @@ function dispatch_evex_map5(opcode, pfx) = {
       let modrm = fetch(1);
       let src_reg = evex_reg_idx(modrm, pfx);
       let src = modrm_xrm_evex(modrm, pfx, 2);
-      set_eflags_fp_compare(read_simd(128, src_reg)[15..0] : word, decode_scalar_src(16, src))
+      set_eflags_fp_compare(read_simd(128, src_reg)[15..0] : word, decode_scalar_src(16, src), true)
     },
 
     // MAP5 0x6E: VMOVW (66) — load 16-bit value to XMM low, zero-extend

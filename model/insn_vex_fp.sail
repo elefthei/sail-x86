@@ -379,8 +379,8 @@ function dispatch_vex_0f_fp(op, pfx) = {
     let xreg = modrm_xreg(modrm, pfx);
     let src2 = modrm_xrm(modrm, pfx);
     if mp == MP_NONE
-    then set_eflags_fp_compare(read_simd(128, xreg)[31..0] : dword, decode_scalar_src(src2))
-    else set_eflags_fp_compare(read_simd(128, xreg)[63..0] : qword, decode_scalar_src(src2))
+    then set_eflags_fp_compare(read_simd(128, xreg)[31..0] : dword, decode_scalar_src(src2), false)
+    else set_eflags_fp_compare(read_simd(128, xreg)[63..0] : qword, decode_scalar_src(src2), false)
   },
 
   // 0F 2F: VCOMISS (NP) / VCOMISD (66)
@@ -391,8 +391,8 @@ function dispatch_vex_0f_fp(op, pfx) = {
     let xreg = modrm_xreg(modrm, pfx);
     let src2 = modrm_xrm(modrm, pfx);
     if mp == MP_NONE
-    then set_eflags_fp_compare(read_simd(128, xreg)[31..0] : dword, decode_scalar_src(src2))
-    else set_eflags_fp_compare(read_simd(128, xreg)[63..0] : qword, decode_scalar_src(src2))
+    then set_eflags_fp_compare(read_simd(128, xreg)[31..0] : dword, decode_scalar_src(src2), true)
+    else set_eflags_fp_compare(read_simd(128, xreg)[63..0] : qword, decode_scalar_src(src2), true)
   },
 
   // 0F 50: VMOVMSKPS (NP) / VMOVMSKPD (66) — extract sign bits to GPR
