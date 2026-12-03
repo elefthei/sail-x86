@@ -667,6 +667,9 @@ function complete_vm_exit(reason, qual) = {
   // --- Return to VMX root operation ---
   in_vmx_non_root = false;
   ept_active = false;
+  // A VM exit during event delivery ends that delivery: the host starts
+  // with no exception being delivered.
+  exception_depth = 0;
   // in_vmx_root remains true
 
   // RFLAGS: SDM §28.5.5: "RFLAGS is cleared, except bit 1 (always 1)"

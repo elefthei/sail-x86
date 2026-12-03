@@ -1039,6 +1039,31 @@ TEST(tpr_shadow_entry_checks) {
 }
 
 // =========================================================================
+// Test: a guest fault intercepted by the exception bitmap exits to the host
+// =========================================================================
+TEST(exception_bitmap_exit) {
+  x86::Model model;
+  init_vmx_model(model);
+  u8 guest_code[] = { 0x0F, 0x0B };  // UD2
+  setup_guest_vmcs(model, guest_code, sizeof(guest_code));
+  model.zvmcs.zexception_bitmap = (1U << 6);  // #UD
+  model.zsystem_state = x86::zSysRunning;  // setup_guest_vmcs ends in HLT
+  u8 launch[] = { 0x0F, 0x01, 0xC2 };  // VMLAUNCH
+  run_code(model, CODE_ADDR, launch, sizeof(launch), 1);
+  ASSERT_TRUE(model.zin_vmx_non_root);
+  // Deliver the guest's #UD (system mode) so the exception bitmap applies.
+  model.zsystem_mode = true;
+  model.za20_enabled = true;
+  model.zstep(UNIT);
+  ASSERT_TRUE(model.zin_vmx_root && !model.zin_vmx_non_root);
+  ASSERT_EQ(model.zvmcs.zexit_reason, 0x0U);  // exception or NMI
+  ASSERT_EQ(model.zvmcs.zexit_interruption_info, 0x80000306U);
+  ASSERT_EQ(model.zvmcs.zguest_rip, GUEST_CODE);  // fault: at the UD2
+  ASSERT_EQ(model.zexception_depth, 0L);
+  model.model_fini();
+}
+
+// =========================================================================
 
 static void setup_vm86_guest(x86::Model &model) {
   static const u8 cpuid[] = {0x0f, 0xa2};
@@ -1138,6 +1163,7 @@ int main() {
   run_test_cr3_load_targets();
   run_test_tpr_shadow();
   run_test_tpr_shadow_entry_checks();
+  run_test_exception_bitmap_exit();
   run_test_vm86_guest_entry_and_exit();
   run_test_vm86_guest_segment_checks();
   printf("\n%d passed, %d failed\n", tests_passed, tests_failed);

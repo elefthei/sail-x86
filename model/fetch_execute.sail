@@ -184,7 +184,12 @@ function step() = {
               fault_error_code = err2;
               return ()
             },
-            VMExit(_, _) => return (),
+            // The exception bitmap intercepts the fault, or its delivery
+            // causes a VM exit (an EPT violation on the IDT or stack).
+            VMExit(reason, qual) => {
+              complete_vm_exit(reason, qual);
+              return ()
+            },
           }
         } else {
           // RF as the pushed RFLAGS image would carry it (see
