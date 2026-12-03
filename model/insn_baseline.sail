@@ -2109,7 +2109,13 @@ function dispatch_2byte_gpr(op, pfx) = {
       let cmp_result = acc - dest_val;
       update_flags_sub(cmp_result, acc, dest_val);
       // As for the byte form: the accumulator is written only when unequal.
-      v(os, dest) = blend(dest_val, src, ZF);
+      // A memory destination is written back on a failed compare (SDM
+      // CMPXCHG), a register destination is not: Intel and AMD keep the
+      // upper half of a 32-bit register (shina-lab/sail-x86#3).
+      match dest {
+        RM_reg(_) => if ZF == 0b1 then v(os, dest) = src,
+        _ => v(os, dest) = blend(dest_val, src, ZF),
+      };
       if ZF == 0b0 then v(RAX) = dest_val
     },
 

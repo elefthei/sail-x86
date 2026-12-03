@@ -3037,6 +3037,23 @@ TEST(rcl_rcr_count_multiple_of_width_plus_one) {
   }
 }
 
+TEST(cmpxchg32_register_destination) {
+  // A failed compare loads EAX (zero-extended) but leaves a register
+  // destination alone, upper half included (Intel and AMD hardware).
+  for (bool equal : {false, true}) {
+    x86::Model model;
+    init_model(model);
+    model.zGPR.data[0] = equal ? 0xaaaaaaaa00000002ULL : 0xaaaaaaaa00000001ULL;
+    model.zGPR.data[1] = 0xbbbbbbbb00000002ULL;
+    u8 code[] = { 0x0F, 0xB1, 0xC1, 0xF4 };  // CMPXCHG ECX, EAX
+    ASSERT_EQ(run_code(model, 0x100000, code, sizeof(code)), RUN_HALTED);
+    ASSERT_EQ((u64)model.zZF, equal ? 1UL : 0UL);
+    ASSERT_EQ(model.zGPR.data[0], equal ? 0xaaaaaaaa00000002ULL : 0x2ULL);
+    ASSERT_EQ(model.zGPR.data[1], equal ? 0x2ULL : 0xbbbbbbbb00000002ULL);
+    model.model_fini();
+  }
+}
+
 // =========================================================================
 
 TEST(sse_shuffle_rip_relative_immediate) {
@@ -3429,6 +3446,7 @@ int main() {
   run_test_pop_ds_real_mode();
   run_test_push_seg_ud_in_64bit();
   run_test_rcl_rcr_count_multiple_of_width_plus_one();
+  run_test_cmpxchg32_register_destination();
 
   printf("\n%d passed, %d failed\n", tests_passed, tests_failed);
   return tests_failed > 0 ? 1 : 0;
