@@ -25,10 +25,8 @@ set(c_model "${c_model_no_ext}.cpp")
 set(c_model_header "${c_model_no_ext}.h")
 set(c_model_registers "${CMAKE_BINARY_DIR}/sail_x86_registers.inc")
 
-# No --Oconstant-fold: in Sail 0.20.1 it folds calls with constant arguments
-# to functions that compare an enum register (e.g. cur_mode == LongMode),
-# reading the register as if it held no enum value, so the comparison is
-# always false.
+# --Oconstant-fold requires Sail >= 0.20.3: earlier versions miscompile
+# comparisons against enum registers (e.g. cur_mode == LongMode).
 add_custom_command(
     DEPENDS ${sail_srcs} ${project_file}
     OUTPUT ${c_model} ${c_model_header} ${c_model_registers}
@@ -41,6 +39,7 @@ add_custom_command(
         --memo-z3-path "${CMAKE_CURRENT_BINARY_DIR}/sail_smt_cache"
         -o ${c_model_no_ext}
         -O
+        --Oconstant-fold
         --memo-z3
         --cpp
         --cpp-namespace x86
