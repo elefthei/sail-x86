@@ -92,19 +92,6 @@ function check_vmentry_controls() = {
   // with IA-32e mode. If host EFER.LMA will be set, bit 9 must be 1.
   // (We check this in host state checks instead.)
 
-  // VM-entry controls: "IA-32e mode guest" (bit 9) consistency checks.
-  // If entry_ctl bit 9 = 1 (IA-32e mode guest), then guest CR0.PG and
-  // CR4.PAE must both be set.
-  if entry_ctl[9] == 0b1 then {
-    if vmcs.guest_cr0[31] == 0b0 then return false;  // PG must be set
-    if vmcs.guest_cr4[5] == 0b0 then return false     // PAE must be set
-  };
-
-  // If entry_ctl bit 9 = 0 (not IA-32e mode), guest CR4.PCIDE must be 0.
-  if entry_ctl[9] == 0b0 then {
-    if vmcs.guest_cr4[17] == 0b1 then return false    // PCIDE
-  };
-
   // CR3-target count must not exceed 4 (SDM §27.2.1.1)
   if unsigned(vmcs.cr3_target_count) > 4 then return false;
 
@@ -138,20 +125,6 @@ function check_vmentry_controls() = {
     if int_type == 0b001 then return false
   };
 
-  // Guest CR0 fixed-bit checks (SDM §27.2.1.1)
-  // With unrestricted guest (secondary bit 7), PE and PG are not required.
-  let unrestricted : bool = proc1[31] == 0b1 & vmcs.secondary_proc_controls[7] == 0b1;
-  let cr0_fixed0 : qword = if unrestricted then 0x0000000000000020  // only NE
-                            else 0x0000000080000021;  // PE + NE + PG
-  let cr0_fixed1 : qword = 0x00000000FFFFFFFF;
-  if (vmcs.guest_cr0 & cr0_fixed0) != cr0_fixed0 then return false;
-  if (vmcs.guest_cr0 & cr0_fixed1) != vmcs.guest_cr0 then return false;
-
-  // Guest CR4 fixed-bit checks
-  let cr4_fixed0 : qword = 0x0000000000002000;  // VMXE
-  let cr4_fixed1 : qword = 0x00000000FFFFFFFF;
-  if (vmcs.guest_cr4 & cr4_fixed1) != vmcs.guest_cr4 then return false;
-
   // EPT and VM-function controls (SDM §26.2.1.1)
   let sec : dword = if proc1[31] == 0b1 then vmcs.secondary_proc_controls else zeros();
   if sec[1] == 0b1 & ~(valid_eptp(vmcs.ept_pointer)) then return false;
@@ -173,16 +146,20 @@ val check_vmentry_guest_state : unit -> bool
 function check_vmentry_guest_state() = {
   let entry_ctl = vmcs.entry_controls;
 
-  // CR0 fixed-bit checks — relaxed with unrestricted guest
+  // CR0 and CR4 fixed bits (SDM §27.3.1.1); with unrestricted guest,
+  // PE and PG need not be set.
   let unrestricted : bool = vmcs.primary_proc_controls[31] == 0b1
                           & vmcs.secondary_proc_controls[7] == 0b1;
-  let cr0_fixed0 : qword = if unrestricted then 0x0000000000000020
-                            else 0x0000000080000021;
+  let cr0_fixed0 : qword = if unrestricted then 0x0000000000000020  // NE
+                            else 0x0000000080000021;  // PE NE PG
   if (vmcs.guest_cr0 & cr0_fixed0) != cr0_fixed0 then return false;
+  if vmcs.guest_cr0[63..32] != zeros() then return false;
+  if vmcs.guest_cr4[13] == 0b0 then return false;  // VMXE
+  if vmcs.guest_cr4[63..32] != zeros() then return false;
 
-  // CR4 fixed-bit checks
-  let cr4_fixed0 : qword = 0x0000000000002000;
-  if (vmcs.guest_cr4 & cr4_fixed0) != cr4_fixed0 then return false;
+  // IA-32e mode guest requires CR4.PAE; without it CR4.PCIDE must be 0
+  if entry_ctl[9] == 0b1 & vmcs.guest_cr4[5] == 0b0 then return false;
+  if entry_ctl[9] == 0b0 & vmcs.guest_cr4[17] == 0b1 then return false;
 
   // CR0.PG=1 requires CR0.PE=1 (SDM §27.2.3.1)
   if vmcs.guest_cr0[31] == 0b1 & vmcs.guest_cr0[0] == 0b0 then return false;

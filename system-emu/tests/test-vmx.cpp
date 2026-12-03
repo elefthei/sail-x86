@@ -1058,6 +1058,30 @@ TEST(tpr_shadow_entry_checks) {
   model.model_fini();
 }
 
+// Invalid guest control registers are a VM-entry failure (SDM §27.3.1.1,
+// §27.8): exit reason 33 with bit 31 set, not VMfailValid.
+TEST(guest_cr_entry_failure) {
+  for (int which = 0; which < 4; which++) {
+    x86::Model model;
+    init_vmx_model(model);
+    u8 guest_code[] = { 0x0F, 0xA2 };
+    setup_guest_vmcs(model, guest_code, sizeof(guest_code));
+    model.zvmcs.zvm_instruction_error = 0;
+    switch (which) {
+    case 0: model.zvmcs.zguest_cr0 &= ~1ULL; break;           // PE without unrestricted guest
+    case 1: model.zvmcs.zguest_cr0 |= 1ULL << 32; break;      // reserved CR0 bit
+    case 2: model.zvmcs.zguest_cr4 &= ~(1ULL << 5); break;    // IA-32e guest without PAE
+    case 3: model.zvmcs.zguest_cr4 |= 1ULL << 40; break;      // reserved CR4 bit
+    }
+    launch_guest(model);
+    ASSERT_TRUE(model.zin_vmx_root && !model.zin_vmx_non_root);
+    ASSERT_EQ(model.zvmcs.zexit_reason, 0x80000021U);
+    ASSERT_EQ(model.zvmcs.zvm_instruction_error, 0U);
+    ASSERT_EQ(model.zvmcs.zlaunch_state, 0U);
+    model.model_fini();
+  }
+}
+
 // =========================================================================
 // Test: a guest fault intercepted by the exception bitmap exits to the host
 // =========================================================================
@@ -1248,6 +1272,7 @@ int main() {
   run_test_cr3_load_targets();
   run_test_tpr_shadow();
   run_test_tpr_shadow_entry_checks();
+  run_test_guest_cr_entry_failure();
   run_test_exception_bitmap_exit();
   run_test_vm86_guest_entry_and_exit();
   run_test_vm86_guest_segment_checks();
