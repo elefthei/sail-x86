@@ -88,6 +88,7 @@ let VMXERR_VMPTRLD_WRONG_REV           : dword = 0x0000000B
 let VMXERR_VMRW_UNSUPPORTED_FIELD      : dword = 0x0000000C
 let VMXERR_VMWRITE_READONLY            : dword = 0x0000000D
 let VMXERR_VMXON_IN_ROOT               : dword = 0x0000000F
+let VMXERR_INVEPT_INVVPID_OPERAND      : dword = 0x0000001C
 
 // =========================================================================
 // VMCS revision identifier
@@ -123,6 +124,8 @@ struct VMCS_data = {
   page_fault_error_match  : dword,   // Page-fault error-code match
   tpr_threshold           : dword,   // TPR threshold
   ept_pointer             : qword,   // EPT pointer (root of EPT page tables)
+  vm_function_controls    : qword,   // VM-function controls
+  eptp_list_address       : qword,   // EPTP-list address (EPTP switching)
   cr0_guest_host_mask     : qword,   // CR0 guest/host mask
   cr0_read_shadow         : qword,   // CR0 read shadow
   cr4_guest_host_mask     : qword,   // CR4 guest/host mask
@@ -271,6 +274,8 @@ function default_vmcs() = struct {
   page_fault_error_match  = zeros(),
   tpr_threshold           = zeros(),
   ept_pointer             = zeros(),
+  vm_function_controls    = zeros(),
+  eptp_list_address       = zeros(),
   cr0_guest_host_mask     = zeros(),
   cr0_read_shadow         = zeros(),
   cr4_guest_host_mask     = zeros(),

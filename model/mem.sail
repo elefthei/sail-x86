@@ -434,6 +434,14 @@ function check_seg_limit(seg, offset, access_size) = {
 // Then passes the linear address through paging (translate_addr).
 // =========================================================================
 
+// A linear address is canonical when bits 63:N repeat bit N-1, with N = 48
+// under 4-level paging and 57 under 5-level paging (SDM Vol.1 §3.3.7.1,
+// Vol.3A §4.5).  SYSRET and SYSEXIT raise #GP(0) for a non-canonical target.
+val is_canonical_linear : qword -> bool
+function is_canonical_linear(addr) =
+  if CR4[12] == 0b1 then addr[63..56] == zeros() | addr[63..56] == ones()
+  else addr[63..47] == zeros() | addr[63..47] == ones()
+
 // Translate a logical (segment, offset) pair to a linear address,
 // performing segment limit checking with the given access size.
 // Also applies the RIP-relative fixup if pending.
