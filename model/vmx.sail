@@ -40,6 +40,17 @@ function vmx_fail_invalid() = {
 // Returns true if checks pass, false otherwise.
 // =========================================================================
 
+// "Use TPR shadow" (primary processor-based control 21): MOV to/from CR8
+// that does not exit accesses VTPR, the 32-bit field at offset 80H of the
+// virtual-APIC page, instead of the APIC TPR (SDM Vol.3C §30.3).  The
+// virtual-APIC address is a host physical address, so the access bypasses
+// EPT.
+val vmx_tpr_shadow : unit -> bool
+function vmx_tpr_shadow() = in_vmx_non_root & vmcs.primary_proc_controls[21] == 0b1
+
+val read_vtpr : unit -> dword
+function read_vtpr() = mem_read_event(32, acc_implicit, vmcs.virtual_apic_page_addr + 0x0000000000000080)
+
 // Check VM-execution control fields, VM-exit controls, VM-entry controls.
 // SDM §27.2.1: Checks on VMX Controls.
 val check_vmentry_controls : unit -> bool
@@ -84,6 +95,18 @@ function check_vmentry_controls() = {
   // If "use MSR bitmaps" (bit 28), bitmap address must be 4KB-aligned
   if proc1[28] == 0b1 then {
     if vmcs.msr_bitmap[11..0] != 0x000 then return false
+  };
+
+  // If "use TPR shadow" (bit 21) (SDM Vol.3C §27.2.1.1): the virtual-APIC
+  // address must be 4-KByte aligned; without virtual-interrupt delivery
+  // (not supported) bits 31:4 of the TPR threshold must be 0; and without
+  // "virtualize APIC accesses" (not supported) the TPR threshold[3:0] must
+  // not exceed VTPR[7:4].
+  if proc1[21] == 0b1 then {
+    if vmcs.virtual_apic_page_addr[11..0] != 0x000 then return false;
+    if vmcs.tpr_threshold[31..4] != zeros() then return false;
+    let vtpr = read_vtpr();
+    if unsigned(vmcs.tpr_threshold[3..0]) > unsigned(vtpr[7..4]) then return false
   };
 
   // VM-entry interruption info: if valid (bit 31), type must be consistent
@@ -909,27 +932,73 @@ function vmx_exit_if_rdtscp() = {
 // and guest/host masks for CR0/CR4.
 // Simplified: CR0/CR4 writes that change bits in the guest/host mask
 // cause VM exit. CR3 exits are controlled by bits 15-16.
-val vmx_exit_if_cr_write : (range(0, 15), qword) -> unit
-function vmx_exit_if_cr_write(cr_idx, new_val) = {
+// Exit qualification for control-register accesses (SDM Vol.3C Table
+// 28-3): bits 3:0 the CR number, bits 5:4 the access type (0 MOV to CR,
+// 1 MOV from CR), bits 11:8 the general-purpose register operand.
+val cr_access_qual : (range(0, 15), bits(2), gpr_idx) -> qword
+function cr_access_qual(cr_idx, access_type, reg) =
+  zero_extend(to_bits(4, reg) @ 0b00 @ access_type @ to_bits(4, cr_idx))
+
+// With "CR3-load exiting", MOV to CR3 exits "unless the value of its
+// source operand is equal to one of the CR3-target values"; only the first
+// CR3-target-count values are considered (SDM Vol.3C §26.1.3).
+val cr3_is_target : qword -> bool
+function cr3_is_target(value) = {
+  let n = unsigned(vmcs.cr3_target_count);
+  (n > 0 & value == vmcs.cr3_target_0) | (n > 1 & value == vmcs.cr3_target_1)
+  | (n > 2 & value == vmcs.cr3_target_2) | (n > 3 & value == vmcs.cr3_target_3)
+}
+
+// MOV to CR exits (SDM Vol.3C §26.1.3).
+val vmx_exit_if_cr_write : (range(0, 15), qword, gpr_idx) -> unit
+function vmx_exit_if_cr_write(cr_idx, new_val, reg) = {
   if in_vmx_non_root then {
     let should_exit : bool = match cr_idx {
       // CR0: exit if changing any bit in guest/host mask
       0 => (new_val & vmcs.cr0_guest_host_mask) != (CR0 & vmcs.cr0_guest_host_mask),
-      // CR3: exit if bit 15 set and new value doesn't match any target
-      3 => vmcs.primary_proc_controls[15] == 0b1,
+      3 => vmcs.primary_proc_controls[15] == 0b1 & ~(cr3_is_target(new_val)),
       // CR4: exit if changing any bit in guest/host mask
       4 => (new_val & vmcs.cr4_guest_host_mask) != (CR4 & vmcs.cr4_guest_host_mask),
+      // CR8-load exiting
+      8 => vmcs.primary_proc_controls[19] == 0b1,
       _ => false,
     };
     if should_exit then {
-      // Qualification: SDM Table 28-3
-      // Bits 3:0 = CR number, Bits 5:4 = access type (0=MOV to CR),
-      // Bits 11:8 = source register
-      let qual : qword = zero_extend(to_bits(4, cr_idx));
       vmcs.exit_instr_length = (decode_pos - insn_start)[31..0];
-      throw VMExit(VMEXIT_CR_ACCESS, qual)
+      throw VMExit(VMEXIT_CR_ACCESS, cr_access_qual(cr_idx, 0b00, reg))
     }
   }
+}
+
+// MOV from CR exits: CR3-store exiting and CR8-store exiting (SDM
+// Vol.3C §26.1.3).
+val vmx_exit_if_cr_read : (range(0, 15), gpr_idx) -> unit
+function vmx_exit_if_cr_read(cr_idx, reg) = {
+  if in_vmx_non_root then {
+    let should_exit : bool = match cr_idx {
+      3 => vmcs.primary_proc_controls[16] == 0b1,
+      8 => vmcs.primary_proc_controls[20] == 0b1,
+      _ => false,
+    };
+    if should_exit then {
+      vmcs.exit_instr_length = (decode_pos - insn_start)[31..0];
+      throw VMExit(VMEXIT_CR_ACCESS, cr_access_qual(cr_idx, 0b01, reg))
+    }
+  }
+}
+
+// MOV to CR8 with the TPR shadow: "bits 7:4 of VTPR are written with bits
+// 3:0 of the source operand, and the remainder of VTPR (bits 3:0 and bits
+// 31:8) are cleared", then TPR virtualization: without virtual-interrupt
+// delivery, a VM exit occurs if VTPR[7:4] < TPR threshold[3:0] (SDM
+// Vol.3C §30.3, §30.1.2).  The exit is trap-like, taken by step() after
+// the instruction completes.
+val write_vtpr : bits(4) -> unit
+function write_vtpr(tpr) = {
+  let vtpr : dword = zero_extend(tpr @ 0x0);
+  mem_write_event(32, acc_implicit, vmcs.virtual_apic_page_addr + 0x0000000000000080, vtpr);
+  if unsigned(tpr) < unsigned(vmcs.tpr_threshold[3..0]) then
+    vmx_tpr_below_pending = true
 }
 
 // CR read: for CR0/CR4, return shadow value for masked bits (SDM §26.1.3).
@@ -941,6 +1010,8 @@ function vmx_cr_read_shadow(cr_idx) = {
     match cr_idx {
       0 => Some((CR0 & ~(vmcs.cr0_guest_host_mask)) | (vmcs.cr0_read_shadow & vmcs.cr0_guest_host_mask)),
       4 => Some((CR4 & ~(vmcs.cr4_guest_host_mask)) | (vmcs.cr4_read_shadow & vmcs.cr4_guest_host_mask)),
+      // MOV from CR8 with the TPR shadow reads VTPR[7:4] (SDM Vol.3C §30.3)
+      8 => if vmx_tpr_shadow() then Some(zero_extend(read_vtpr()[7..4])) else None(),
       _ => None(),
     }
   } else {

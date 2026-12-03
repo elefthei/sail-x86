@@ -695,6 +695,9 @@ All 132/213/231 forms, scalar and packed, float32 and float64:
 
 #### 1.25.7 VMX (Virtual Machine Extensions)
 - [x] All VMX instructions (VMXON/OFF, VMLAUNCH/RESUME, VMCALL, VMCLEAR/PTRLD/PTRST, VMREAD/WRITE, VMFUNC, INVEPT/INVVPID) — implemented (insn_vmx.sail, vmx.sail, vmx_vmcs.sail); hosts Linux/KVM as a nested hypervisor with EPT
+- [x] MOV CR exits: CR3-load (with CR3-target values), CR3-store, CR8-load, CR8-store, with the full exit qualification — vmx.sail vmx_exit_if_cr_write/vmx_exit_if_cr_read
+- [x] Use TPR shadow: CR8 accesses go to VTPR on the virtual-APIC page, trap-like TPR-below-threshold VM exit, VM-entry checks — vmx.sail write_vtpr, fetch_execute.sail
+- [ ] Virtualize APIC accesses, APIC-register virtualization, virtual-interrupt delivery — not advertised
 
 #### 1.25.8 SMX (Safer Mode Extensions)
 - [N/A] SENTER, SEXIT (measured launch) — SMX not targeted
@@ -854,7 +857,7 @@ All 132/213/231 forms, scalar and packed, float32 and float64:
 - [x] CR3 (page-directory base, PCID) — verified: register CR3 : qword, used in pt_walk for paging
 - [x] CR4 (VME, PVI, TSD, DE, PSE, PAE, MCE, PGE, PCE, OSFXSR, OSXMMEXCPT,
         LA57, FSGSBASE, PCIDE, OSXSAVE) — verified: bit positions defined in regs.sail:305-320; SMEP/SMAP/PKE/CET/PKS not yet modeled
-- [N/A] CR8 (TPR, 64-bit mode only) — APIC task priority register not modeled
+- [x] CR8 (TPR, 64-bit mode only) — aliases the local APIC TPR via __read_cr8/__write_cr8; VMX TPR shadow and CR8 exits
 - [x] XCR0 (XSAVE feature enable) — verified: XGETBV returns 0xE7 for XCR0
 
 ### 3.11 Debug Registers

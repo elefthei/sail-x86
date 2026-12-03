@@ -904,6 +904,141 @@ TEST(msr_bitmap) {
 }
 
 // =========================================================================
+// MOV to/from CR exits and the TPR shadow
+// =========================================================================
+static void launch_guest(x86::Model &model) {
+  u8 launch_code[] = {
+    0x0F, 0x01, 0xC2,  // VMLAUNCH
+    0xF4,              // HLT (host resumes here)
+  };
+  run_code(model, CODE_ADDR, launch_code, sizeof(launch_code));
+}
+
+TEST(cr8_load_exit) {
+  x86::Model model;
+  init_vmx_model(model);
+  u8 guest_code[] = { 0x44, 0x0F, 0x22, 0xC1 };  // MOV CR8, RCX
+  setup_guest_vmcs(model, guest_code, sizeof(guest_code));
+  model.zvmcs.zprimary_proc_controls = (1U << 19);  // CR8-load exiting
+  model.zGPR.data[1] = 5;
+  launch_guest(model);
+  ASSERT_TRUE(model.zin_vmx_root && !model.zin_vmx_non_root);
+  ASSERT_EQ(model.zvmcs.zexit_reason, 0x1CU);
+  ASSERT_EQ(model.zvmcs.zexit_qualification, 0x108UL);  // CR8, MOV to, RCX
+  ASSERT_EQ(model.zvmcs.zexit_instr_length, 4U);
+  ASSERT_EQ(model.zvmcs.zguest_rip, GUEST_CODE);
+  ASSERT_EQ(model.zCR8, 0U);
+  model.model_fini();
+}
+
+TEST(cr8_store_exit) {
+  x86::Model model;
+  init_vmx_model(model);
+  u8 guest_code[] = { 0x44, 0x0F, 0x20, 0xC2 };  // MOV RDX, CR8
+  setup_guest_vmcs(model, guest_code, sizeof(guest_code));
+  model.zvmcs.zprimary_proc_controls = (1U << 20);  // CR8-store exiting
+  launch_guest(model);
+  ASSERT_EQ(model.zvmcs.zexit_reason, 0x1CU);
+  ASSERT_EQ(model.zvmcs.zexit_qualification, 0x218UL);  // CR8, MOV from, RDX
+  model.model_fini();
+}
+
+TEST(cr3_store_exit) {
+  x86::Model model;
+  init_vmx_model(model);
+  u8 guest_code[] = { 0x0F, 0x20, 0xD8 };  // MOV RAX, CR3
+  setup_guest_vmcs(model, guest_code, sizeof(guest_code));
+  model.zvmcs.zprimary_proc_controls = (1U << 16);  // CR3-store exiting
+  launch_guest(model);
+  ASSERT_EQ(model.zvmcs.zexit_reason, 0x1CU);
+  ASSERT_EQ(model.zvmcs.zexit_qualification, 0x13UL);  // CR3, MOV from, RAX
+  model.model_fini();
+}
+
+TEST(cr3_load_targets) {
+  x86::Model model;
+  init_vmx_model(model);
+  u8 guest_code[] = {
+    0x0F, 0x20, 0xD8,  // MOV RAX, CR3
+    0x0F, 0x22, 0xD8,  // MOV CR3, RAX
+    0x0F, 0xA2,        // CPUID
+  };
+  setup_guest_vmcs(model, guest_code, sizeof(guest_code));
+  model.zvmcs.zprimary_proc_controls = (1U << 15);  // CR3-load exiting
+  model.zvmcs.zcr3_target_count = 2;
+  model.zvmcs.zcr3_target_1 = model.zCR3;
+  launch_guest(model);
+  ASSERT_EQ(model.zvmcs.zexit_reason, 0x0AU);  // CR3 matched a target
+  model.model_fini();
+
+  x86::Model model2;
+  init_vmx_model(model2);
+  setup_guest_vmcs(model2, guest_code, sizeof(guest_code));
+  model2.zvmcs.zprimary_proc_controls = (1U << 15);
+  model2.zvmcs.zcr3_target_count = 1;  // target 1 is not considered
+  model2.zvmcs.zcr3_target_1 = model2.zCR3;
+  launch_guest(model2);
+  ASSERT_EQ(model2.zvmcs.zexit_reason, 0x1CU);
+  ASSERT_EQ(model2.zvmcs.zexit_qualification, 0x3UL);  // CR3, MOV to, RAX
+  ASSERT_EQ(model2.zvmcs.zguest_rip, GUEST_CODE + 3);
+  model2.model_fini();
+}
+
+static constexpr u64 VAPIC_ADDR = 0x205000;  // 4KB aligned
+TEST(tpr_shadow) {
+  x86::Model model;
+  init_vmx_model(model);
+  u8 guest_code[] = {
+    0x44, 0x0F, 0x20, 0xC0,        // MOV RAX, CR8
+    0xB9, 0x04, 0x00, 0x00, 0x00,  // MOV ECX, 4
+    0x44, 0x0F, 0x22, 0xC1,        // MOV CR8, RCX (4 >= threshold: no exit)
+    0x44, 0x0F, 0x20, 0xC2,        // MOV RDX, CR8
+    0xB9, 0x02, 0x00, 0x00, 0x00,  // MOV ECX, 2
+    0x44, 0x0F, 0x22, 0xC1,        // MOV CR8, RCX (2 < 3: TPR below threshold)
+    0x0F, 0xA2,                    // CPUID
+  };
+  setup_guest_vmcs(model, guest_code, sizeof(guest_code));
+  model.zvmcs.zprimary_proc_controls = (1U << 21);  // Use TPR shadow
+  model.zvmcs.zvirtual_apic_page_addr = VAPIC_ADDR;
+  model.zvmcs.ztpr_threshold = 3;
+  model.phys_mem.write32(VAPIC_ADDR + 0x80, 0x0000AB57);
+  launch_guest(model);
+  ASSERT_TRUE(model.zin_vmx_root && !model.zin_vmx_non_root);
+  ASSERT_EQ(model.zGPR.data[0], 5UL);  // VTPR[7:4]
+  ASSERT_EQ(model.zGPR.data[2], 4UL);
+  ASSERT_EQ(model.phys_mem.read32(VAPIC_ADDR + 0x80), 0x20U);
+  ASSERT_EQ(model.zvmcs.zexit_reason, 0x2BU);  // TPR below threshold
+  ASSERT_EQ(model.zvmcs.zexit_qualification, 0UL);
+  ASSERT_EQ(model.zvmcs.zguest_rip, GUEST_CODE + 26);  // trap-like
+  ASSERT_EQ(model.zCR8, 0U);  // the APIC TPR is untouched
+  model.model_fini();
+}
+
+TEST(tpr_shadow_entry_checks) {
+  x86::Model model;
+  init_vmx_model(model);
+  u8 guest_code[] = { 0x0F, 0xA2 };
+  setup_guest_vmcs(model, guest_code, sizeof(guest_code));
+  model.zvmcs.zprimary_proc_controls = (1U << 21);
+  model.zvmcs.zvirtual_apic_page_addr = VAPIC_ADDR;
+  model.phys_mem.write32(VAPIC_ADDR + 0x80, 0x50);
+  model.zvmcs.ztpr_threshold = 6;  // above VTPR[7:4]
+  launch_guest(model);
+  ASSERT_TRUE(!model.zin_vmx_non_root);
+  ASSERT_EQ(model.zvmcs.zvm_instruction_error, 7U);
+
+  model.zvmcs.ztpr_threshold = 5;
+  model.zvmcs.zvirtual_apic_page_addr = VAPIC_ADDR + 0x80;  // misaligned
+  launch_guest(model);
+  ASSERT_TRUE(!model.zin_vmx_non_root);
+
+  model.zvmcs.zvirtual_apic_page_addr = VAPIC_ADDR;
+  launch_guest(model);
+  ASSERT_EQ(model.zvmcs.zexit_reason, 0x0AU);  // entered and exited on CPUID
+  model.model_fini();
+}
+
+// =========================================================================
 
 static void setup_vm86_guest(x86::Model &model) {
   static const u8 cpuid[] = {0x0f, 0xa2};
@@ -997,6 +1132,12 @@ int main() {
   run_test_io_exit();
   run_test_vmresume();
   run_test_msr_bitmap();
+  run_test_cr8_load_exit();
+  run_test_cr8_store_exit();
+  run_test_cr3_store_exit();
+  run_test_cr3_load_targets();
+  run_test_tpr_shadow();
+  run_test_tpr_shadow_entry_checks();
   run_test_vm86_guest_entry_and_exit();
   run_test_vm86_guest_segment_checks();
   printf("\n%d passed, %d failed\n", tests_passed, tests_failed);

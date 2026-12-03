@@ -1430,6 +1430,7 @@ function dispatch_2byte_gpr(op, pfx) = {
       let rex_r_eff : bit = if pfx.has_rex then pfx.rex_r else 0b0;
       let cr_idx : range(0, 15) = unsigned(rex_r_eff @ modrm[5..3]);
       let rm_idx : gpr_idx = unsigned(pfx.rex_b @ modrm[2..0]);
+      vmx_exit_if_cr_read(cr_idx, rm_idx);
       let cr_val : qword = match vmx_cr_read_shadow(cr_idx) {
         Some(shadow_val) => shadow_val,
         None() => match cr_idx {
@@ -1454,7 +1455,7 @@ function dispatch_2byte_gpr(op, pfx) = {
       let cr_idx : range(0, 15) = unsigned(rex_r_eff @ modrm[5..3]);
       let rm_idx : gpr_idx = unsigned(pfx.rex_b @ modrm[2..0]);
       let cr_val : qword = v(rm_idx);
-      vmx_exit_if_cr_write(cr_idx, cr_val);
+      vmx_exit_if_cr_write(cr_idx, cr_val, rm_idx);
       match cr_idx {
         0 => {
           // SDM Vol.2B MOV to CR: setting a reserved bit in CR0[63:32] is
@@ -1501,8 +1502,11 @@ function dispatch_2byte_gpr(op, pfx) = {
           // SDM Vol.2B MOV to CR: #GP(0) on setting a reserved bit in CR8;
           // only the TPR field, bits 3:0, is defined (Vol.3A §2.5).
           if cr_val[63..4] != zeros() then raise_GP0();
-          CR8 = cr_val[3..0];
-          __write_cr8(CR8)
+          if vmx_tpr_shadow() then write_vtpr(cr_val[3..0])
+          else {
+            CR8 = cr_val[3..0];
+            __write_cr8(CR8)
+          }
         },
         _ => raise_UD(),
       };

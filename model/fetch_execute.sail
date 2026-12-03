@@ -60,6 +60,7 @@ function step() = {
   event_delivered = false;
   locked_insn = false;
   rep_trap_rf = false;
+  vmx_tpr_below_pending = false;
   // Data breakpoints hit by a MOV SS/POP SS are delivered after the
   // following instruction (SDM Vol.3B §20.3.1.2), so they survive one step.
   if ss_shadow != 1 then {
@@ -216,6 +217,24 @@ function step() = {
   // otherwise we fall through to the next instruction.
   if ~(faulted) & system_state == SysRunning then
     RIP = match next_rip { Some(t) => t, None() => decode_pos };
+
+  // TPR-below-threshold VM exit (SDM Vol.3C §30.1.2): trap-like, so the
+  // guest RIP is that of the next instruction.  It takes priority over the
+  // debug traps of the instruction, which are recorded in the guest's
+  // pending debug exceptions field instead (SDM Vol.3C §28.3.4; Table
+  // 25-5: B3-B0 in bits 3:0, enabled breakpoint in bit 12, BS in bit 14).
+  if vmx_tpr_below_pending & ~(faulted) & system_state == SysRunning then {
+    vmx_tpr_below_pending = false;
+    let bs : qword = if ss_shadow != 2 & tf_at_start & ~(event_delivered) then 0x0000000000004000 else zeros();
+    let dbp : bits(4) = if ss_shadow != 2 then pending_dbp else 0x0;
+    let enabled_bp : qword = if dbp != 0x0 then 0x0000000000001000 else zeros();
+    vmcs.guest_pending_dbg_exc = bs | enabled_bp | zero_extend(dbp);
+    vmcs.exit_instr_length = 0x00000000;
+    ss_shadow = match ss_shadow { 2 => 1, _ => 0 };
+    sti_shadow = match sti_shadow { 2 => 1, _ => 0 };
+    complete_vm_exit(VMEXIT_TPR_BELOW, zeros());
+    return ()
+  };
 
   // Debug traps after the instruction, reported together in DR6:
   //   BS — single step (SDM Vol.3B §20.3.1.4): TF was set at the start,

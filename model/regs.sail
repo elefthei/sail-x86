@@ -1173,6 +1173,11 @@ register ia32_feature_control : qword = 0x0000000000000005
 // Avoids re-reading VMCS control bits on every phys_read/phys_write.
 register ept_active : bool = false
 
+// A MOV to CR8 in VMX non-root operation with "use TPR shadow" lowered
+// VTPR below the TPR threshold: a trap-like VM exit follows the
+// instruction (SDM Vol.3C §30.1.2).  step() clears it and takes the exit.
+register vmx_tpr_below_pending : bool = false
+
 // =========================================================================
 // A20 gate
 //
