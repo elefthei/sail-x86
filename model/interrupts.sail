@@ -521,8 +521,13 @@ function deliver_exception_inner(vec, err_code, kind) = {
 // If delivery itself faults, the fault is caught and re-entered through
 // this function, which applies the escalation rules before retrying.
 // Triple fault throws Fault(EXN_MC, 0) as an unrecoverable signal.
-val deliver_exception : (exception_vector, dword, EventKind) -> unit
-function deliver_exception(vec, err_code, kind) = {
+// Nested delivery recurses with one unit of fuel less (a termination measure
+// for Lean); running out is a model failure, like the C emulator's stack.
+// (Flags rather than early returns: Sail's Lean backend mistypes a try in a
+// function with early returns.)
+val deliver_exception_fuel : (nat, exception_vector, dword, EventKind) -> unit
+termination_measure deliver_exception_fuel(fuel, _, _, _) = fuel
+function deliver_exception_fuel(fuel, vec, err_code, kind) = {
   // Single-step bookkeeping (fetch_execute.sail): an event delivered during
   // an instruction means no single-step trap after it, and delivery ends
   // the STI and MOV SS/POP SS shadows (SDM Vol.3A §7.8.1, §7.8.3).
@@ -561,7 +566,7 @@ function deliver_exception(vec, err_code, kind) = {
   let second_class = classify_exception(vec);
 
   // === Double-fault escalation (SDM Vol.3 Table 7-5) ===
-  if exception_depth >= 2 then {
+  let escalated : bool = if exception_depth >= 2 then {
     // Currently delivering #DF
     match second_class {
       EC_Benign => (),  // Handle serially: deliver benign exception normally
@@ -570,7 +575,8 @@ function deliver_exception(vec, err_code, kind) = {
         exception_depth = 0;
         throw Fault(EXN_MC, 0x00000000)
       },
-    }
+    };
+    false
   } else if exception_depth == 1 then {
     // Currently delivering another exception — check escalation
     let escalate : bool = match delivering_exc_class {
@@ -581,30 +587,40 @@ function deliver_exception(vec, err_code, kind) = {
     if escalate then {
       // Escalate to #DF
       exception_depth = 2;
-      deliver_exception(EXN_DF, 0x00000000, EV_Exception);
-      return ()
-    };
-    // Handle serially: update class for further nesting checks
-    delivering_exc_class = second_class;
-  };
-
-  // Set nesting state for the duration of this delivery
-  if exception_depth == 0 then {
-    exception_depth = 1;
-    delivering_exc_class = second_class;
-  };
-
-  // Attempt delivery — catch faults and re-enter with escalation
-  try {
-    deliver_exception_inner(vec, err_code, kind)
-  } catch {
-    Fault(vec2, err2) => {
-      // Fault during delivery — re-enter with escalation logic (always an exception)
-      deliver_exception(vec2, err2, EV_Exception);
-      return ()
+      if fuel > 0 then deliver_exception_fuel(fuel - 1, EXN_DF, 0x00000000, EV_Exception)
+        else assert(false, "deliver_exception: nesting too deep");
+      true
+    } else {
+      // Handle serially: update class for further nesting checks
+      delivering_exc_class = second_class;
+      false
     }
-  };
+  } else false;
+  if ~(escalated) then {
 
-  // Successful delivery — reset nesting
-  exception_depth = 0;
+    // Set nesting state for the duration of this delivery
+    if exception_depth == 0 then {
+      exception_depth = 1;
+      delivering_exc_class = second_class;
+    };
+
+    // Attempt delivery — catch faults and re-enter with escalation
+    let delivered : bool = try {
+      deliver_exception_inner(vec, err_code, kind);
+      true
+    } catch {
+      Fault(vec2, err2) => {
+        // Fault during delivery — re-enter with escalation logic (always an exception)
+        if fuel > 0 then deliver_exception_fuel(fuel - 1, vec2, err2, EV_Exception)
+        else assert(false, "deliver_exception: nesting too deep");
+        false
+      }
+    };
+
+    // Successful delivery — reset nesting
+    if delivered then exception_depth = 0
+  }
 }
+
+val deliver_exception : (exception_vector, dword, EventKind) -> unit
+function deliver_exception(vec, err_code, kind) = deliver_exception_fuel(64, vec, err_code, kind)
