@@ -583,17 +583,13 @@ function dispatch_opcode_2byte(opcode, pfx) = {
           raise_UD()
         }
       } else if op3 == 128 & get_mandatory_prefix(pfx) == MP_66 then {
-        // 66 0F 38 80: INVEPT r64, m128 — Invalidate EPT TLB
-        if cur_cpl != 0 then raise_GP0();
-        if ~(in_vmx_root) & ~(in_vmx_non_root) then raise_UD();
-        if in_vmx_non_root then {
-          vmcs.exit_instr_length = (decode_pos - insn_start)[31..0];
-          throw VMExit(VMEXIT_INVEPT, 0x0000000000000000)
-        };
+        // 66 0F 38 80: INVEPT r, m128 (SDM Vol.3C §31.3)
         let (reg, src) = fetch_modrm(pfx);
-        let _ : xmmword = rm_mem(src); // consume operand
-        __tlb_flush();
-        vmx_succeed()
+        match src { RM_mem(m) => exec_invept(reg.gpr_idx, m), RM_reg(_) => raise_UD() }
+      } else if op3 == 129 & get_mandatory_prefix(pfx) == MP_66 then {
+        // 66 0F 38 81: INVVPID r, m128 (SDM Vol.3C §31.3)
+        let (reg, src) = fetch_modrm(pfx);
+        match src { RM_mem(m) => exec_invvpid(reg.gpr_idx, m), RM_reg(_) => raise_UD() }
       } else if op3 == 130 & get_mandatory_prefix(pfx) == MP_66 then {
         // 66 0F 38 82: INVPCID r64, m128 — Invalidate TLB by PCID.  The
         // register form is undefined, a decode-time #UD ahead of the

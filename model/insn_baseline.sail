@@ -17,14 +17,6 @@ function general_detect_check() = {
   }
 }
 
-// A linear address is canonical when bits 63:N repeat bit N-1, with N = 48
-// under 4-level paging and 57 under 5-level paging (SDM Vol.1 §3.3.7.1,
-// Vol.3A §4.5).  SYSRET and SYSEXIT raise #GP(0) for a non-canonical target.
-val is_canonical_linear : qword -> bool
-function is_canonical_linear(addr) =
-  if CR4[12] == 0b1 then addr[63..56] == zeros() | addr[63..56] == ones()
-  else addr[63..47] == zeros() | addr[63..47] == ones()
-
 // LOCK is valid only on the lockable instructions and only where the
 // destination is in memory (SDM Vol.2B LOCK): with a register operand,
 // or on CMP (which does not write), it raises #UD.
@@ -1172,9 +1164,12 @@ function dispatch_2byte_gpr(op, pfx) = {
         195 => exec_vmresume(),
 
         // 0F 01 C4: VMXOFF (SDM Vol.3C §31.2.2)
-        196 => {
-          vmx_exit_vmx_insn(VMEXIT_VMXOFF);
-          exec_vmxoff()
+        196 => exec_vmxoff(),
+
+        // NP 0F 01 D4: VMFUNC (SDM Vol.3C §31.3)
+        212 => {
+          if get_mandatory_prefix(pfx) != MP_NONE then raise_UD();
+          exec_vmfunc()
         },
 
         // 0F 01 F8: SWAPGS, in 64-bit mode at CPL 0: "IF CS.L ≠ 1 (* Not
@@ -1495,6 +1490,8 @@ function dispatch_2byte_gpr(op, pfx) = {
           // Vol.3A §2.5 defines bits 14:0, 25:16, 27, 28 and 32; the rest
           // (15, 26, 31:29, 63:33) are reserved.
           if (cr_val & 0xFFFFFFFEE4008000) != zeros() then raise_GP0();
+          // CR4.VMXE is reserved without CPUID.01H:ECX.VMX
+          if cr_val[13] == 0b1 & ~(has_vmx) then raise_GP0();
           // #GP(0) on leaving IA-32e mode by clearing CR4.PAE
           if EFER[10] == 0b1 & cr_val[5] == 0b0 then raise_GP0();
           // SDM: #GP(0) if changing CR4.LA57 (bit 12) while paging is enabled
@@ -1710,13 +1707,13 @@ function dispatch_2byte_gpr(op, pfx) = {
         0x00000488 => 0x0000000000002000, // VMX_CR4_FIXED0: VMXE must be 1
         0x00000489 => 0x00000000FFFFFFFF, // VMX_CR4_FIXED1: all bits allowed
         0x0000048A => 0x000000000000002E, // VMX_VMCS_ENUM
-        0x0000048B => 0x001010EA00000000, // VMX_PROCBASED_CTLS2: EPT, unrestricted guest, RDTSCP, WBINVD, INVPCID, XSAVES
-        0x0000048C => 0x0000000006134141, // VMX_EPT_VPID_CAP: exec-only, 4-level walk, UC, WB, 2MB, 1GB, INVEPT
+        0x0000048B => 0x001030EA00000000, // VMX_PROCBASED_CTLS2: EPT, unrestricted guest, RDTSCP, WBINVD, INVPCID, VM functions, XSAVES
+        0x0000048C => 0x00000F0106134141, // VMX_EPT_VPID_CAP: exec-only, 4-level walk, UC, WB, 2MB, 1GB, INVEPT, INVVPID types 0-3
         0x0000048D => 0x0000003F00000000, // VMX_TRUE_PINBASED_CTLS
         0x0000048E => 0xFFF9FFFE04006172, // VMX_TRUE_PROCBASED_CTLS
         0x0000048F => 0x003FFFFF00036DFB, // VMX_TRUE_EXIT_CTLS
         0x00000490 => 0x0000F3FF000011FB, // VMX_TRUE_ENTRY_CTLS
-        0x00000491 => 0x0000000000000000, // VMX_VMFUNC: no VM functions
+        0x00000491 => 0x0000000000000001, // VMX_VMFUNC: EPTP switching
         0x00000492 => 0x0000000000000000, // VMX_PROCBASED_CTLS3: no tertiary controls
         _ => __rdmsr(ecx),
       };
@@ -2478,19 +2475,9 @@ function dispatch_2byte_gpr(op, pfx) = {
             // NP 0F C7 /6 mem → VMPTRLD
             // 66 0F C7 /6 mem → VMCLEAR
             // F3 0F C7 /6 mem → VMXON
-            if pfx.has_rep then
-              vmx_exit_vmx_insn(VMEXIT_VMXON)
-            else if pfx.has_opsize then
-              vmx_exit_vmx_insn(VMEXIT_VMCLEAR)
-            else
-              vmx_exit_vmx_insn(VMEXIT_VMPTRLD);
-            let addr = seg_linear(m, 8);
-            if pfx.has_rep then
-              exec_vmxon(addr)
-            else if pfx.has_opsize then
-              exec_vmclear(addr)
-            else
-              exec_vmptrld(addr)
+            if pfx.has_rep then exec_vmxon(m)
+            else if pfx.has_opsize then exec_vmclear(m)
+            else exec_vmptrld(m)
           },
         },
         // /7: RDSEED or RDPID (mod=11) or VMPTRST (mod!=11)
@@ -2520,8 +2507,7 @@ function dispatch_2byte_gpr(op, pfx) = {
           },
           RM_mem(m) => {
             // /7 mem: VMPTRST — store current VMCS pointer
-            vmx_exit_vmx_insn(VMEXIT_VMPTRST);
-            exec_vmptrst(seg_linear(m, 8))
+            exec_vmptrst(m)
           },
         },
         _ => raise_UD(),
@@ -2546,17 +2532,14 @@ function dispatch_2byte_gpr(op, pfx) = {
           & (get_mandatory_prefix(pfx) == MP_66 | get_mandatory_prefix(pfx) == MP_F2) =>
       exec_sse4a(op, pfx),
 
-    // 0F 78: VMREAD r/m64, r64 (SDM Vol.3C §31.2.4)
-    // In 64-bit mode, operand size is always 64 bits.
+    // 0F 78: VMREAD r/m, r (SDM Vol.3C §31.2.4)
     120 => {
-      vmx_exit_vmx_insn(VMEXIT_VMREAD);
       let (reg, dest) = fetch_modrm(pfx);
       exec_vmread(pfx, dest, reg.gpr_idx)
     },
 
-    // 0F 79: VMWRITE r64, r/m64 (SDM Vol.3C §31.2.5)
+    // 0F 79: VMWRITE r, r/m (SDM Vol.3C §31.2.5)
     121 => {
-      vmx_exit_vmx_insn(VMEXIT_VMWRITE);
       let (reg, src) = fetch_modrm(pfx);
       exec_vmwrite(pfx, src, reg.gpr_idx)
     },

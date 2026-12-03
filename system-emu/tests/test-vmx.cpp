@@ -243,6 +243,26 @@ TEST(vmcs_write_read) {
   ASSERT_EQ(model.zZF, 0UL);
   ASSERT_EQ(model.zGPR.data[1], 0xDEADUL);  // RCX = read-back value
 
+  // VMCLEAR the current VMCS: it is written back and no VMCS is current
+  run_code(model, CODE_ADDR, vmclear, sizeof(vmclear));
+  ASSERT_EQ(model.zCF, 0UL);
+  ASSERT_EQ(model.zZF, 0UL);
+  u8 vmptrst[] = {
+    0x0F, 0xC7, 0x3C, 0x25,  // VMPTRST [DATA_ADDR + 8]
+    (u8)(DATA_ADDR + 8), (u8)((DATA_ADDR + 8) >> 8),
+    (u8)((DATA_ADDR + 8) >> 16), (u8)((DATA_ADDR + 8) >> 24),
+    0xF4,
+  };
+  run_code(model, CODE_ADDR, vmptrst, sizeof(vmptrst));
+  ASSERT_EQ(model.phys_mem.read64(DATA_ADDR + 8), ~0ULL);
+
+  // Reloading it restores the field
+  run_code(model, CODE_ADDR, vmptrld, sizeof(vmptrld));
+  ASSERT_EQ(model.zZF, 0UL);
+  model.zGPR.data[1] = 0;
+  run_code(model, CODE_ADDR, vmread, sizeof(vmread));
+  ASSERT_EQ(model.zGPR.data[1], 0xDEADUL);
+
   model.model_fini();
 }
 
@@ -1038,6 +1058,30 @@ TEST(tpr_shadow_entry_checks) {
   model.model_fini();
 }
 
+// Invalid guest control registers are a VM-entry failure (SDM §27.3.1.1,
+// §27.8): exit reason 33 with bit 31 set, not VMfailValid.
+TEST(guest_cr_entry_failure) {
+  for (int which = 0; which < 4; which++) {
+    x86::Model model;
+    init_vmx_model(model);
+    u8 guest_code[] = { 0x0F, 0xA2 };
+    setup_guest_vmcs(model, guest_code, sizeof(guest_code));
+    model.zvmcs.zvm_instruction_error = 0;
+    switch (which) {
+    case 0: model.zvmcs.zguest_cr0 &= ~1ULL; break;           // PE without unrestricted guest
+    case 1: model.zvmcs.zguest_cr0 |= 1ULL << 32; break;      // reserved CR0 bit
+    case 2: model.zvmcs.zguest_cr4 &= ~(1ULL << 5); break;    // IA-32e guest without PAE
+    case 3: model.zvmcs.zguest_cr4 |= 1ULL << 40; break;      // reserved CR4 bit
+    }
+    launch_guest(model);
+    ASSERT_TRUE(model.zin_vmx_root && !model.zin_vmx_non_root);
+    ASSERT_EQ(model.zvmcs.zexit_reason, 0x80000021U);
+    ASSERT_EQ(model.zvmcs.zvm_instruction_error, 0U);
+    ASSERT_EQ(model.zvmcs.zlaunch_state, 0U);
+    model.model_fini();
+  }
+}
+
 // =========================================================================
 // Test: a guest fault intercepted by the exception bitmap exits to the host
 // =========================================================================
@@ -1141,6 +1185,71 @@ TEST(vm86_guest_segment_checks) {
   model.model_fini();
 }
 
+// =========================================================================
+// Test: outside 64-bit mode VMREAD/VMWRITE use 32-bit operands
+// =========================================================================
+TEST(vmread_vmwrite_32bit) {
+  x86::Model model;
+  init_vmx_model(model);
+
+  model.phys_mem.write64(DATA_ADDR, VMXON_REGION);
+  u8 vmxon[] = {
+    0xF3, 0x0F, 0xC7, 0x34, 0x25,
+    (u8)(DATA_ADDR), (u8)(DATA_ADDR >> 8),
+    (u8)(DATA_ADDR >> 16), (u8)(DATA_ADDR >> 24),
+    0xF4,
+  };
+  run_code(model, CODE_ADDR, vmxon, sizeof(vmxon));
+  ASSERT_TRUE(model.zin_vmx_root);
+  model.phys_mem.write64(DATA_ADDR, VMCS_REGION);
+  u8 vmclear[] = {
+    0x66, 0x0F, 0xC7, 0x34, 0x25,
+    (u8)(DATA_ADDR), (u8)(DATA_ADDR >> 8),
+    (u8)(DATA_ADDR >> 16), (u8)(DATA_ADDR >> 24),
+    0xF4,
+  };
+  run_code(model, CODE_ADDR, vmclear, sizeof(vmclear));
+  u8 vmptrld[] = {
+    0x0F, 0xC7, 0x34, 0x25,
+    (u8)(DATA_ADDR), (u8)(DATA_ADDR >> 8),
+    (u8)(DATA_ADDR >> 16), (u8)(DATA_ADDR >> 24),
+    0xF4,
+  };
+  run_code(model, CODE_ADDR, vmptrld, sizeof(vmptrld));
+  ASSERT_EQ(model.zZF, 0UL);
+
+  // 32-bit protected mode, paging off
+  model.zcur_mode = x86::zProtectedMode;
+  model.zCR0 &= ~(1UL << 31);
+  model.zEFER &= ~((1UL << 8) | (1UL << 10));
+  model.zSegCache.data[x86::SEG_CS].zseg_l = 0;
+  model.zSegCache.data[x86::SEG_CS].zseg_db = 1;
+
+  // VMWRITE EAX, EBX: only EBX[31:0] is written
+  model.zGPR.data[0] = 0x681E;                 // RAX = guest RIP encoding
+  model.zGPR.data[3] = 0xFFFFFFFF00000002ULL;  // RBX
+  u8 vmwrite[] = { 0x0F, 0x79, 0xC3, 0xF4 };
+  run_code(model, CODE_ADDR, vmwrite, sizeof(vmwrite));
+  ASSERT_EQ(model.zZF, 0UL);
+  ASSERT_EQ((u64)model.zvmcs.zguest_rip, 0x2UL);
+
+  // VMREAD [disp32], EAX: only 4 bytes of the field are stored
+  model.phys_mem.write64(DATA_ADDR, ~0ULL);
+  model.zvmcs.zguest_rip = 0x100000005ULL;
+  model.zGPR.data[0] = 0x681E;
+  u8 vmread[] = {
+    0x0F, 0x78, 0x05,
+    (u8)(DATA_ADDR), (u8)(DATA_ADDR >> 8),
+    (u8)(DATA_ADDR >> 16), (u8)(DATA_ADDR >> 24),
+    0xF4,
+  };
+  run_code(model, CODE_ADDR, vmread, sizeof(vmread));
+  ASSERT_EQ(model.zZF, 0UL);
+  ASSERT_EQ(model.phys_mem.read64(DATA_ADDR), 0xFFFFFFFF00000005ULL);
+
+  model.model_fini();
+}
+
 int main() {
   printf("VMX tests:\n");
   run_test_vmxon_basic();
@@ -1163,9 +1272,11 @@ int main() {
   run_test_cr3_load_targets();
   run_test_tpr_shadow();
   run_test_tpr_shadow_entry_checks();
+  run_test_guest_cr_entry_failure();
   run_test_exception_bitmap_exit();
   run_test_vm86_guest_entry_and_exit();
   run_test_vm86_guest_segment_checks();
+  run_test_vmread_vmwrite_32bit();
   printf("\n%d passed, %d failed\n", tests_passed, tests_failed);
   return tests_failed > 0 ? 1 : 0;
 }
