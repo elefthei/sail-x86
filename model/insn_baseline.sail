@@ -1442,7 +1442,9 @@ function dispatch_2byte_gpr(op, pfx) = {
           _ => raise_UD(),
         },
       };
-      v(rm_idx) = cr_val;
+      // Outside 64-bit mode the operand size is 32 bits (SDM Vol.2B MOV CR).
+      if cur_mode == LongMode then v(rm_idx) = cr_val
+      else v(32, rm_idx) = cr_val[31..0];
       finish_system_register_move()
     },
 
@@ -1454,7 +1456,8 @@ function dispatch_2byte_gpr(op, pfx) = {
       let rex_r_eff : bit = if pfx.has_rex then pfx.rex_r else 0b0;
       let cr_idx : range(0, 15) = unsigned(rex_r_eff @ modrm[5..3]);
       let rm_idx : gpr_idx = unsigned(pfx.rex_b @ modrm[2..0]);
-      let cr_val : qword = v(rm_idx);
+      // Outside 64-bit mode only the low 32 bits of the source are used.
+      let cr_val : qword = if cur_mode == LongMode then v(rm_idx) else zero_extend(v(32, rm_idx));
       vmx_exit_if_cr_write(cr_idx, cr_val, rm_idx);
       match cr_idx {
         0 => {
