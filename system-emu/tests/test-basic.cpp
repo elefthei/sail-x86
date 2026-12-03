@@ -3020,6 +3020,23 @@ TEST(push_seg_ud_in_64bit) {
   model.model_fini();
 }
 
+TEST(rcl_rcr_count_multiple_of_width_plus_one) {
+  // RCL/RCR AL, 9 rotate the 9-bit CF:AL by 0, but the masked count is not
+  // 0, so the flags are affected: OF is undefined (0 here), not preserved.
+  for (u8 ext : {0xD0, 0xD8}) {  // /2 RCL, /3 RCR
+    x86::Model model;
+    init_model(model);
+    model.zGPR.data[0] = 0x81;
+    model.zCF = 1; model.zOF = 1;
+    u8 code[] = { 0xC0, ext, 9, 0xF4 };  // RCL/RCR AL, 9
+    ASSERT_EQ(run_code(model, 0x100000, code, sizeof(code)), RUN_HALTED);
+    ASSERT_EQ(model.zGPR.data[0], 0x81UL);
+    ASSERT_EQ((u64)model.zCF, 1UL);
+    ASSERT_EQ((u64)model.zOF, 0UL);
+    model.model_fini();
+  }
+}
+
 // =========================================================================
 
 TEST(sse_shuffle_rip_relative_immediate) {
@@ -3411,6 +3428,7 @@ int main() {
   run_test_push_ss_pop_ss_16bit();
   run_test_pop_ds_real_mode();
   run_test_push_seg_ud_in_64bit();
+  run_test_rcl_rcr_count_multiple_of_width_plus_one();
 
   printf("\n%d passed, %d failed\n", tests_passed, tests_failed);
   return tests_failed > 0 ? 1 : 0;

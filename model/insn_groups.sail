@@ -448,10 +448,12 @@ function exec_rcl(a, count_raw) = {
   // OF defined only for masked==1; undefined otherwise
   OF = blend(undefined, OF, is_eq(to_bits(6, masked), 0b000001));
 
-  let c_nz : bit = is_nonzero(to_bits(6, c));
-  CF = blend(old_CF, CF, c_nz);
-  OF = blend(old_OF, OF, c_nz);
-  blend(a, rotated['os..1], c_nz)
+  // Only a masked count of 0 leaves the flags alone: a count that is a
+  // multiple of 'os + 1 rotates by 0, but OF is still undefined.
+  let count_nz : bit = is_nonzero(to_bits(6, masked));
+  CF = blend(old_CF, CF, count_nz);
+  OF = blend(old_OF, OF, count_nz);
+  blend(a, rotated['os..1], count_nz)
 }
 
 val exec_rcr : forall 'os, 'os in {8, 16, 32, 64}. (bits('os), byte) -> bits('os)
@@ -471,10 +473,12 @@ function exec_rcr(a, count_raw) = {
   let rotated = rotr(wide, c);
   CF = rotated[0];
 
-  let c_nz : bit = is_nonzero(to_bits(6, c));
-  CF = blend(old_CF, CF, c_nz);
-  OF = blend(old_OF, OF, c_nz);
-  blend(a, rotated['os..1], c_nz)
+  // Only a masked count of 0 leaves the flags alone: a count that is a
+  // multiple of 'os + 1 rotates by 0, but OF is still undefined.
+  let count_nz : bit = is_nonzero(to_bits(6, masked));
+  CF = blend(old_CF, CF, count_nz);
+  OF = blend(old_OF, OF, count_nz);
+  blend(a, rotated['os..1], count_nz)
 }
 
 // =========================================================================
