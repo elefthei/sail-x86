@@ -65,6 +65,7 @@ function exec_vmxon(m) = {
   in_vmx_non_root = false;
   vmxon_region_pa = vmxon_pa;
   vmcs_ptr = None();
+  vmcs_slots_drop();
 
   vmx_succeed()
 }
@@ -81,7 +82,10 @@ function exec_vmxoff() = {
 
   in_vmx_root = false;
   in_vmx_non_root = false;
+  // Active VMCSs that software did not VMCLEAR are lost; their memory
+  // images are left as they are.
   vmcs_ptr = None();
+  vmcs_slots_drop();
 
   // Clear CR4.VMXE is NOT done by VMXOFF per SDM — software must do it.
   vmx_succeed()
@@ -93,7 +97,8 @@ function exec_vmxoff() = {
 // Encoding: NP 0F C7 /6 mem
 // Operand: m64 containing physical address of VMCS region.
 //
-// Loads the specified VMCS as the current VMCS. Deserializes from memory.
+// Makes the specified VMCS current.  Its data come from the processor if
+// it is active, else from memory.
 // =========================================================================
 
 val exec_vmptrld : MemRef -> unit
@@ -120,15 +125,16 @@ function exec_vmptrld(m) = {
     return ()
   };
 
-  // If there's already a current VMCS, serialize it first
-  match vmcs_ptr {
-    Some(old_pa) => vmcs_serialize(old_pa),
-    None() => (),
+  // The previous current VMCS stays active, on the processor.
+  let already_current : bool = match vmcs_ptr { Some(pa) => pa == new_vmcs_pa, None() => false };
+  if ~(already_current) then {
+    match vmcs_ptr { Some(old_pa) => vmcs_slot_put(old_pa, vmcs), None() => () };
+    vmcs_ptr = Some(new_vmcs_pa);
+    match vmcs_slot_find(new_vmcs_pa) {
+      Some(i) => { vmcs = vmcs_slot_data[i]; vmcs_slot_pa[i] = None() },
+      None() => vmcs_deserialize(new_vmcs_pa),
+    }
   };
-
-  // Load the new VMCS
-  vmcs_ptr = Some(new_vmcs_pa);
-  vmcs_deserialize(new_vmcs_pa);
 
   vmx_succeed()
 }
@@ -139,8 +145,8 @@ function exec_vmptrld(m) = {
 // Encoding: 66 0F C7 /6 mem
 // Operand: m64 containing physical address of VMCS region.
 //
-// Sets the launch state to "clear" and serializes to memory.
-// If the operand is the current VMCS, also invalidates vmcs_ptr.
+// Sets the launch state to "clear", writes the VMCS data back to memory
+// and makes the VMCS inactive (and not current).
 // =========================================================================
 
 val exec_vmclear : MemRef -> unit
@@ -160,23 +166,20 @@ function exec_vmclear(m) = {
     return ()
   };
 
-  match vmcs_ptr {
-    Some(cur_pa) => {
-      if cur_pa == clear_pa then {
-        // Clearing the current VMCS: set to "clear" state, serialize, invalidate
-        vmcs.launch_state = 0x00000000;
-        vmcs_serialize(clear_pa);
-        vmcs_ptr = None()
-      } else {
-        // Clearing a non-current VMCS: write launch_state=clear directly
-        // We read the VMCS from memory, clear launch_state, write back
-        phys_write(32, clear_pa + 8 + 656, 0x00000000 : dword)
-      }
+  // Write the data back to memory with launch state "clear"; the VMCS
+  // becomes inactive.
+  let is_current : bool = match vmcs_ptr { Some(pa) => pa == clear_pa, None() => false };
+  if is_current then {
+    vmcs.launch_state = 0x00000000;
+    vmcs_serialize(clear_pa, vmcs);
+    vmcs_ptr = None()
+  } else match vmcs_slot_find(clear_pa) {
+    Some(i) => {
+      vmcs_slot_data[i].launch_state = 0x00000000;
+      vmcs_serialize(clear_pa, vmcs_slot_data[i]);
+      vmcs_slot_pa[i] = None()
     },
-    None() => {
-      // No current VMCS; just clear the launch state in memory
-      phys_write(32, clear_pa + 8 + 656, 0x00000000 : dword)
-    },
+    None() => vmcs_put(32, clear_pa, clear_pa + 8 + 656, 0x00000000),
   };
 
   vmx_succeed()

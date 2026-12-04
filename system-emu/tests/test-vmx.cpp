@@ -276,6 +276,72 @@ TEST(vmcs_write_read) {
 }
 
 // =========================================================================
+// Test: active VMCSs stay on the processor; the memory image is masked
+// =========================================================================
+TEST(vmcs_active_slots) {
+  static constexpr u64 VMCS_B = 0x208000;
+  static constexpr u64 RIP_OFF = 8 + 186 + 40;
+  x86::Model model;
+  init_vmx_model(model);
+  model.phys_mem.write32(VMCS_B, 1);
+  for (size_t i = 0; i < model.zvmcs_format_key.len; i++)
+    model.zvmcs_format_key.data[i] = (i * 7 + 1) & 0xFF;
+
+  auto mem_insn = [&](std::vector<u8> op, u64 pa) {
+    model.phys_mem.write64(DATA_ADDR, pa);
+    op.insert(op.end(), { 0x34, 0x25, (u8)DATA_ADDR, (u8)(DATA_ADDR >> 8),
+                          (u8)(DATA_ADDR >> 16), (u8)(DATA_ADDR >> 24), 0xF4 });
+    run_code(model, CODE_ADDR, op.data(), op.size());
+  };
+  const std::vector<u8> VMXON = { 0xF3, 0x0F, 0xC7 };
+  const std::vector<u8> VMCLEAR = { 0x66, 0x0F, 0xC7 };
+  const std::vector<u8> VMPTRLD = { 0x0F, 0xC7 };
+  auto guest_rip = [&]() -> u64 {
+    model.zGPR.data[0] = 0x681E;
+    model.zGPR.data[1] = 0;
+    u8 vmread[] = { 0x0F, 0x78, 0xC1, 0xF4 };
+    run_code(model, CODE_ADDR, vmread, sizeof(vmread));
+    return model.zGPR.data[1];
+  };
+  u64 key = 0;
+  for (int i = 0; i < 8; i++)
+    key |= (u64)((((RIP_OFF + i) * 7) + 1) & 0xFF) << (8 * i);
+
+  mem_insn(VMXON, VMXON_REGION);
+  mem_insn(VMCLEAR, VMCS_REGION);
+  mem_insn(VMCLEAR, VMCS_B);
+  mem_insn(VMPTRLD, VMCS_REGION);
+  model.zGPR.data[0] = 0x681E;
+  model.zGPR.data[1] = 0xDEAD;
+  u8 vmwrite[] = { 0x0F, 0x79, 0xC1, 0xF4 };
+  run_code(model, CODE_ADDR, vmwrite, sizeof(vmwrite));
+
+  // Switching to B keeps A on the processor: writes to A's region while
+  // it is active do not reach its data.
+  mem_insn(VMPTRLD, VMCS_B);
+  ASSERT_EQ(model.zZF, 0UL);
+  model.phys_mem.write64(VMCS_REGION + RIP_OFF, 0x1234);
+  mem_insn(VMPTRLD, VMCS_REGION);
+  ASSERT_EQ(guest_rip(), 0xDEADUL);
+
+  // VMCLEAR writes A back in the masked format, leaving the revision ID.
+  mem_insn(VMCLEAR, VMCS_REGION);
+  ASSERT_EQ(model.zZF, 0UL);
+  ASSERT_EQ(model.phys_mem.read64(VMCS_REGION + RIP_OFF), 0xDEADUL ^ key);
+  ASSERT_EQ(model.phys_mem.read32(VMCS_REGION), 1U);
+  mem_insn(VMPTRLD, VMCS_REGION);
+  ASSERT_EQ(guest_rip(), 0xDEADUL);
+
+  // VMCLEAR of the active, non-current B frees its slot.
+  mem_insn(VMCLEAR, VMCS_B);
+  ASSERT_EQ(model.zZF, 0UL);
+  for (size_t i = 0; i < model.zvmcs_slot_pa.len; i++)
+    ASSERT_EQ(model.zvmcs_slot_pa.data[i].kind, x86::Kind_zNonezIbzK);
+
+  model.model_fini();
+}
+
+// =========================================================================
 // Test: VMLAUNCH -> guest CPUID -> VM exit with reason 0xA
 // =========================================================================
 TEST(vmlaunch_cpuid_exit) {
@@ -1458,6 +1524,7 @@ int main() {
   run_test_page_fault_exit_keeps_cr2();
   run_test_interrupt_window_exit();
   run_test_cr0_guest_host_mask();
+  run_test_vmcs_active_slots();
   run_test_vm86_guest_entry_and_exit();
   run_test_vm86_guest_segment_checks();
   run_test_vmread_vmwrite_32bit();

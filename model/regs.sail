@@ -1181,7 +1181,7 @@ register smbase : dword = 0x00030000
 // in_vmx_non_root: true when in VMX non-root operation (guest)
 // vmcs_ptr:        physical address of the current VMCS (None if no current VMCS)
 // vmxon_region_pa: physical address of the VMXON region
-// vmcs:            cached VMCS data (serialized to memory by VMCLEAR)
+// vmcs:            data of the current VMCS (written back to memory by VMCLEAR)
 // =========================================================================
 
 register in_vmx_root     : bool = false
@@ -1189,6 +1189,19 @@ register in_vmx_non_root : bool = false
 register vmcs_ptr        : option(qword) = None()
 register vmxon_region_pa : qword = zeros()
 register vmcs            : VMCS_data = default_vmcs()
+
+// Active VMCSs other than the current one, held on the processor (SDM
+// Vol.3C §25.11.1): VMPTRLD of another VMCS keeps the previous current VMCS
+// here, VMCLEAR writes it back to memory.  The number of slots is
+// implementation-specific; when they are full the model writes slot 0 back,
+// as a processor may at any time.
+register vmcs_slot_pa   : vector(4, option(qword)) = [None(), None(), None(), None()]
+register vmcs_slot_data : vector(4, VMCS_data) =
+  [default_vmcs(), default_vmcs(), default_vmcs(), default_vmcs()]
+
+// Per-byte mask of the model's VMCS memory format (see vmx_vmcs.sail).  It
+// is unspecified, and the same on every processor of a platform.
+register vmcs_format_key : vector(728, byte)
 
 // IA32_FEATURE_CONTROL MSR (0x3A)
 // Bit 0: Lock — once set, WRMSR to this MSR causes #GP(0)

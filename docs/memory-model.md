@@ -159,8 +159,8 @@ The harness has these restrictions:
 - a fault ends the thread and is reported in `fault_vec`; there are no
   interrupts.
 - a test may not write a whole VMCS back to memory (VMCLEAR of the
-  current VMCS, or VMPTRLD with one current): Z3 does not solve the ~100
-  extra writes within 25 minutes. `system_test_vmx` covers that case.
+  current VMCS or of an active one): Z3 does not solve the ~100 extra
+  writes within 25 minutes. `system_test_vmx` covers that case.
 
 ## Limitations
 
