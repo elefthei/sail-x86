@@ -696,6 +696,7 @@ All 132/213/231 forms, scalar and packed, float32 and float64:
 #### 1.25.7 VMX (Virtual Machine Extensions)
 - [x] All VMX instructions (VMXON/OFF, VMLAUNCH/RESUME, VMCALL, VMCLEAR/PTRLD/PTRST, VMREAD/WRITE, VMFUNC, INVEPT/INVVPID) — implemented (insn_vmx.sail, vmx.sail, vmx_vmcs.sail); hosts Linux/KVM as a nested hypervisor with EPT
 - [x] MOV CR exits: CR3-load (with CR3-target values), CR3-store, CR8-load, CR8-store, with the full exit qualification — vmx.sail vmx_exit_if_cr_write/vmx_exit_if_cr_read
+- [x] CR0/CR4 guest/host masks and read shadows: MOV to CR0/CR4, CLTS and LMSW exit when they would change a host-owned bit's shadow value, otherwise leave host-owned bits unmodified; MOV from CR0/CR4 and SMSW read the shadow; VMX fixed bits enforced on MOV to CR0/CR4 in VMX operation — vmx.sail
 - [x] Use TPR shadow: CR8 accesses go to VTPR on the virtual-APIC page, trap-like TPR-below-threshold VM exit, VM-entry checks — vmx.sail write_vtpr, fetch_execute.sail
 - [x] VM-entry checks (SDM §27.2-27.3): controls against the TRUE capability MSRs (constants in vmx.sail, also returned by RDMSR 0x480-0x491), host state, guest state including segments, interruptibility and activity state, VMCS link pointer, event injection — vmx.sail check_vmentry_*
 - [x] Exception bitmap with interruption types: hardware exceptions, INT1, INT3 and INTO (not INT n, interrupts or injected events), #PF error-code mask/match, #PF/#DB exits leave CR2/DR6/DR7 unchanged and report the address/bits; IDT-vectoring information — interrupts.sail deliver_exception_fuel

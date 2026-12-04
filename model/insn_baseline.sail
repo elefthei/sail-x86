@@ -1279,26 +1279,33 @@ function dispatch_2byte_gpr(op, pfx) = {
             // where the APM stores "the low 32 bits of CR0" (Vol.3 SMSW
             // p.476).
             4 => match dest {
+              // In VMX non-root operation the host-owned bits read from the
+              // CR0 read shadow (SDM Vol.3C §26.3).
               RM_reg(r) => {
                 let os = opsize(pfx);
+                let cr0 = vmx_guest_cr0();
                 if os == 32 & cur_mode != LongMode then
-                  v(r) = (undefined : word) @ CR0[15..0]
+                  v(r) = (undefined : word) @ cr0[15..0]
                 else
-                  v(r) = CR0[(os - 1) .. 0]
+                  v(r) = cr0[(os - 1) .. 0]
               },
-              RM_mem(m) => v(m) = CR0[15..0],
+              RM_mem(m) => v(m) = vmx_guest_cr0()[15..0],
             },
 
             // 0F 01 /6: LMSW r/m16 — Load Machine Status Word (requires CPL=0)
             6 => {
               if cur_cpl != 0 then raise_GP0();
               let msw : word = v(dest);
+              let is_mem : bool = match dest { RM_mem(_) => true, RM_reg(_) => false };
+              vmx_exit_if_lmsw(msw, is_mem);
               // LMSW sets low 4 bits of CR0; only PE (bit 0) is sticky
               // (cannot clear PE once set). MP/EM/TS are freely assignable.
+              // In VMX non-root operation it leaves the host-owned bits.
               var new_cr0 = CR0;
               new_cr0[3..1] = msw[3..1];
               new_cr0[0] = msw[0] | CR0[0];
-              CR0 = new_cr0;
+              CR0 = vmx_cr_write_value(0, new_cr0);
+              new_cr0 = CR0;
               // SDM Vol.2A LMSW: setting PE enters protected mode. Retain
               // segment caches until reloaded (Vol.3A 12.9.1, step 9).
               if cur_mode == RealMode & new_cr0[0] == 0b1 then
@@ -1391,7 +1398,7 @@ function dispatch_2byte_gpr(op, pfx) = {
     // 0F 06: CLTS — Clear TS flag in CR0 (requires CPL=0)
     6 => {
       if cur_cpl != 0 then raise_GP0();
-      CR0[3] = 0b0  // TS = bit 3
+      if vmx_clts() then CR0[3] = 0b0  // TS = bit 3
     },
 
     // 0F 07: SYSRET (exec_sysret)
@@ -1458,6 +1465,7 @@ function dispatch_2byte_gpr(op, pfx) = {
       // Outside 64-bit mode only the low 32 bits of the source are used.
       let cr_val : qword = if cur_mode == LongMode then v(rm_idx) else zero_extend(v(32, rm_idx));
       vmx_exit_if_cr_write(cr_idx, cr_val, rm_idx);
+      let cr_val : qword = vmx_cr_write_value(cr_idx, cr_val);
       match cr_idx {
         0 => {
           // SDM Vol.2B MOV to CR: setting a reserved bit in CR0[63:32] is
@@ -1470,6 +1478,7 @@ function dispatch_2byte_gpr(op, pfx) = {
           if cr_val[31] == 0b1 & cr_val[0] == 0b0 then raise_GP0();
           if cr_val[29] == 0b1 & cr_val[30] == 0b0 then raise_GP0();
           if cur_mode == LongMode & cr_val[31] == 0b0 then raise_GP0();
+          vmx_cr_fixed_check(0, cr_val);
           CR0 = cr_val;
           // EFER.LMA = EFER.LME & CR0.PG (SDM Vol.3 §4.1.1)
           let lme = EFER[8];
@@ -1500,6 +1509,7 @@ function dispatch_2byte_gpr(op, pfx) = {
           if EFER[10] == 0b1 & cr_val[5] == 0b0 then raise_GP0();
           // SDM: #GP(0) if changing CR4.LA57 (bit 12) while paging is enabled
           if CR0[31] == 0b1 & cr_val[12] != CR4[12] then raise_GP0();
+          vmx_cr_fixed_check(4, cr_val);
           CR4 = cr_val
         },
         8 => {

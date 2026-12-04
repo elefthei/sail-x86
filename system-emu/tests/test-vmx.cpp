@@ -4,6 +4,7 @@
 // VMWRITE, VMREAD, VMLAUNCH/VMRESUME, VM exits.
 // Runs entirely within the Sail model (no KVM).
 
+#include <vector>
 #include "sail_x86_model.h"
 #include "x86-helpers.h"
 #include <cassert>
@@ -1226,6 +1227,59 @@ TEST(interrupt_window_exit) {
 }
 
 // =========================================================================
+// Test: CR0 bits owned by the host (guest/host mask) read from the read
+// shadow, and writes, CLTS and LMSW exit when they would change the shadow
+// value; writes that do not exit leave the host-owned bits (SDM Vol.3C
+// §26.1.3, §26.3)
+// =========================================================================
+TEST(cr0_guest_host_mask) {
+  for (int which = 0; which < 5; which++) {
+    x86::Model model;
+    init_vmx_model(model);
+    std::vector<u8> code;
+    switch (which) {
+    case 0: code = { 0x0F, 0x20, 0xC0, 0x0F, 0xA2 }; break;   // mov rax, cr0; cpuid
+    case 1: code = { 0x0F, 0x06 }; break;                     // clts
+    case 2: code = { 0x0F, 0x20, 0xC0, 0x48, 0x83, 0xC8, 0x08,
+                     0x0F, 0x22, 0xC0 }; break;               // set TS via mov cr0
+    case 3: code = { 0x0F, 0x20, 0xC0, 0x0F, 0x22, 0xC0,
+                     0x0F, 0xA2 }; break;                     // mov cr0, (shadowed) cr0; cpuid
+    case 4: code = { 0xB8, 0x08, 0x00, 0x00, 0x00,
+                     0x0F, 0x01, 0xF0 }; break;               // lmsw ax (TS)
+    }
+    setup_guest_vmcs(model, code.data(), code.size());
+    model.zvmcs.zcr0_guest_host_mask = 8;                     // TS
+    model.zvmcs.zcr0_read_shadow = (which == 2 || which == 4) ? 0 : 8;
+    launch_guest(model);
+    ASSERT_TRUE(model.zin_vmx_root && !model.zin_vmx_non_root);
+    switch (which) {
+    case 0:
+      ASSERT_EQ(model.zvmcs.zexit_reason, 0xAU);
+      ASSERT_EQ(model.zGPR.data[0] & 8, 8UL);
+      break;
+    case 1:
+      ASSERT_EQ(model.zvmcs.zexit_reason, 0x1CU);
+      ASSERT_EQ(model.zvmcs.zexit_qualification, 0x20UL);  // CLTS
+      break;
+    case 2:
+      ASSERT_EQ(model.zvmcs.zexit_reason, 0x1CU);
+      ASSERT_EQ(model.zvmcs.zexit_qualification, 0UL);     // CR0, MOV to, RAX
+      ASSERT_EQ(model.zvmcs.zguest_rip, GUEST_CODE + 7);
+      break;
+    case 3:
+      ASSERT_EQ(model.zvmcs.zexit_reason, 0xAU);
+      ASSERT_EQ(model.zvmcs.zguest_cr0 & 8, 0UL);          // TS left as it was
+      break;
+    case 4:
+      ASSERT_EQ(model.zvmcs.zexit_reason, 0x1CU);
+      ASSERT_EQ(model.zvmcs.zexit_qualification, 0x80030UL);  // LMSW, source 8
+      break;
+    }
+    model.model_fini();
+  }
+}
+
+// =========================================================================
 
 static constexpr u64 EPT_PML4 = 0x206000;
 static constexpr u64 EPT_PDPT = 0x207000;
@@ -1403,6 +1457,7 @@ int main() {
   run_test_exception_bitmap_event_types();
   run_test_page_fault_exit_keeps_cr2();
   run_test_interrupt_window_exit();
+  run_test_cr0_guest_host_mask();
   run_test_vm86_guest_entry_and_exit();
   run_test_vm86_guest_segment_checks();
   run_test_vmread_vmwrite_32bit();

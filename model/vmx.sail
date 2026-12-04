@@ -1308,13 +1308,10 @@ function vmx_exit_if_invpcid() = {
 }
 
 
-// CR access exit: SDM §25.1 bits 15-16 (CR3-load/store exiting)
-// and guest/host masks for CR0/CR4.
-// Simplified: CR0/CR4 writes that change bits in the guest/host mask
-// cause VM exit. CR3 exits are controlled by bits 15-16.
 // Exit qualification for control-register accesses (SDM Vol.3C Table
 // 28-3): bits 3:0 the CR number, bits 5:4 the access type (0 MOV to CR,
-// 1 MOV from CR), bits 11:8 the general-purpose register operand.
+// 1 MOV from CR, 2 CLTS, 3 LMSW), bits 11:8 the general-purpose register
+// operand.
 val cr_access_qual : (range(0, 15), bits(2), gpr_idx) -> qword
 function cr_access_qual(cr_idx, access_type, reg) =
   zero_extend(to_bits(4, reg) @ 0b00 @ access_type @ to_bits(4, cr_idx))
@@ -1329,16 +1326,16 @@ function cr3_is_target(value) = {
   | (n > 2 & value == vmcs.cr3_target_2) | (n > 3 & value == vmcs.cr3_target_3)
 }
 
-// MOV to CR exits (SDM Vol.3C §26.1.3).
+// MOV to CR exits (SDM Vol.3C §26.1.3).  For CR0 and CR4 the bits set in
+// the guest/host mask are owned by the host: the write exits when it would
+// give such a bit a value other than the read shadow's.
 val vmx_exit_if_cr_write : (range(0, 15), qword, gpr_idx) -> unit
 function vmx_exit_if_cr_write(cr_idx, new_val, reg) = {
   if in_vmx_non_root then {
     let should_exit : bool = match cr_idx {
-      // CR0: exit if changing any bit in guest/host mask
-      0 => (new_val & vmcs.cr0_guest_host_mask) != (CR0 & vmcs.cr0_guest_host_mask),
+      0 => (new_val & vmcs.cr0_guest_host_mask) != (vmcs.cr0_read_shadow & vmcs.cr0_guest_host_mask),
       3 => vmcs.primary_proc_controls[15] == 0b1 & ~(cr3_is_target(new_val)),
-      // CR4: exit if changing any bit in guest/host mask
-      4 => (new_val & vmcs.cr4_guest_host_mask) != (CR4 & vmcs.cr4_guest_host_mask),
+      4 => (new_val & vmcs.cr4_guest_host_mask) != (vmcs.cr4_read_shadow & vmcs.cr4_guest_host_mask),
       // CR8-load exiting
       8 => vmcs.primary_proc_controls[19] == 0b1,
       _ => false,
@@ -1349,6 +1346,66 @@ function vmx_exit_if_cr_write(cr_idx, new_val, reg) = {
     }
   }
 }
+
+// The value a MOV to CR0 or CR4 that does not exit writes: it leaves the
+// host-owned bits unmodified (SDM Vol.3C §26.3).
+val vmx_cr_write_value : (range(0, 15), qword) -> qword
+function vmx_cr_write_value(cr_idx, new_val) =
+  if ~(in_vmx_non_root) then new_val
+  else match cr_idx {
+    0 => (new_val & ~(vmcs.cr0_guest_host_mask)) | (CR0 & vmcs.cr0_guest_host_mask),
+    4 => (new_val & ~(vmcs.cr4_guest_host_mask)) | (CR4 & vmcs.cr4_guest_host_mask),
+    _ => new_val,
+  }
+
+// In VMX operation a CR0 or CR4 value must respect the fixed bits (SDM
+// Vol.3C §24.8); with "unrestricted guest", PE and PG may be 0.
+val vmx_cr_fixed_check : (range(0, 15), qword) -> unit
+function vmx_cr_fixed_check(cr_idx, value) =
+  if in_vmx_root then {
+    let ok : bool = match cr_idx {
+      0 => {
+        let fixed0 : qword =
+          if in_vmx_non_root & vmx_secondary_on(7) then VMX_CR0_FIXED0 & ~(0x0000000080000001)
+          else VMX_CR0_FIXED0;
+        vmx_cr_fixed_ok(value, fixed0, VMX_CR0_FIXED1)
+      },
+      4 => vmx_cr_fixed_ok(value, VMX_CR4_FIXED0, VMX_CR4_FIXED1),
+      _ => true,
+    };
+    if ~(ok) then raise_GP0()
+  }
+
+// CLTS in VMX non-root operation (SDM Vol.3C §26.1.3, §26.3): with TS
+// owned by the host it exits if the read shadow's TS is 1, and otherwise
+// leaves CR0.TS unchanged.  Returns whether CLTS clears CR0.TS.
+val vmx_clts : unit -> bool
+function vmx_clts() =
+  if ~(in_vmx_non_root) | vmcs.cr0_guest_host_mask[3] == 0b0 then true
+  else if vmcs.cr0_read_shadow[3] == 0b1 then {
+    vmcs.exit_instr_length = (decode_pos - insn_start)[31..0];
+    throw VMExit(VMEXIT_CR_ACCESS, 0x0000000000000020);
+    false
+  } else false
+
+// LMSW in VMX non-root operation (SDM Vol.3C §26.1.3): exits if it would
+// set a host-owned PE whose shadow is 0, or give a host-owned MP, EM or TS
+// a value other than the shadow's.  The qualification has access type 3,
+// the operand type (bit 6) and the source data (bits 31:16).
+val vmx_exit_if_lmsw : (word, bool) -> unit
+function vmx_exit_if_lmsw(src, is_mem) =
+  if in_vmx_non_root then {
+    let mask : bits(4) = vmcs.cr0_guest_host_mask[3..0];
+    let shadow : bits(4) = vmcs.cr0_read_shadow[3..0];
+    let pe_exit : bool = mask[0] == 0b1 & shadow[0] == 0b0 & src[0] == 0b1;
+    let other_exit : bool = ((src[3..1] ^ shadow[3..1]) & mask[3..1]) != 0b000;
+    if pe_exit | other_exit then {
+      vmcs.exit_instr_length = (decode_pos - insn_start)[31..0];
+      throw VMExit(VMEXIT_CR_ACCESS,
+                   zero_extend(src) << 16 | (if is_mem then 0x0000000000000040 else zeros())
+                   | 0x0000000000000030)
+    }
+  }
 
 // MOV from CR exits: CR3-store exiting and CR8-store exiting (SDM
 // Vol.3C §26.1.3).
@@ -1398,3 +1455,8 @@ function vmx_cr_read_shadow(cr_idx) = {
     None()
   }
 }
+
+// CR0 as the guest reads it: in VMX non-root operation the host-owned
+// bits come from the read shadow.
+val vmx_guest_cr0 : unit -> qword
+function vmx_guest_cr0() = match vmx_cr_read_shadow(0) { Some(v) => v, None() => CR0 }
