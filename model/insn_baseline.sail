@@ -10,6 +10,9 @@
 val general_detect_check : unit -> unit
 function general_detect_check() = {
   if DR7[13] == bitone then {
+    db_prev_dr6 = DR6;
+    db_prev_dr7 = DR7;
+    db_exit_qual = 0x0000000000002000;
     DR7[13] = bitzero;
     DR6 = (DR6 & 0xFFFFFFFFFFFFFFF0) | 0x0000000000002000;
     RF = 0b1;
@@ -1146,6 +1149,7 @@ function dispatch_2byte_gpr(op, pfx) = {
         // 0F 01 F9: RDTSCP — Read TSC and IA32_TSC_AUX
         // SDM: #GP(0) if CR4.TSD (bit 2) = 1 and CPL > 0
         249 => {
+          vmx_rdtscp_ud();
           if CR4[2] == 0b1 & cur_cpl != 0 then raise_GP0();
           vmx_exit_if_rdtscp();
           let tsc = __rdtsc();
@@ -1696,23 +1700,23 @@ function dispatch_2byte_gpr(op, pfx) = {
         0xC0000101 => SegCache[GS].seg_base,
         0xC0000102 => KERNEL_GS_BASE,
         // VMX Capability MSRs (SDM Appendix A) — read-only
-        0x00000480 => 0x0098040000000001, // VMX_BASIC: rev=1, size=1024, WB, TRUE controls
-        0x00000481 => 0x0000003F00000016, // VMX_PINBASED_CTLS
-        0x00000482 => 0xFFF9FFFE0401E172, // VMX_PROCBASED_CTLS
-        0x00000483 => 0x003FFFFF00036DFF, // VMX_EXIT_CTLS
-        0x00000484 => 0x0000F3FF000011FF, // VMX_ENTRY_CTLS
-        0x00000485 => 0x0000000000000120, // VMX_MISC: LMA store, wait-for-SIPI activity state
-        0x00000486 => 0x0000000080000021, // VMX_CR0_FIXED0: PE+NE+PG must be 1
-        0x00000487 => 0x00000000FFFFFFFF, // VMX_CR0_FIXED1: all allowed
-        0x00000488 => 0x0000000000002000, // VMX_CR4_FIXED0: VMXE must be 1
-        0x00000489 => 0x00000000FFFFFFFF, // VMX_CR4_FIXED1: all bits allowed
-        0x0000048A => 0x000000000000002E, // VMX_VMCS_ENUM
-        0x0000048B => 0x001030EA00000000, // VMX_PROCBASED_CTLS2: EPT, unrestricted guest, RDTSCP, WBINVD, INVPCID, VM functions, XSAVES
-        0x0000048C => 0x00000F0106134141, // VMX_EPT_VPID_CAP: exec-only, 4-level walk, UC, WB, 2MB, 1GB, INVEPT, INVVPID types 0-3
-        0x0000048D => 0x0000003F00000000, // VMX_TRUE_PINBASED_CTLS
-        0x0000048E => 0xFFF9FFFE04006172, // VMX_TRUE_PROCBASED_CTLS
-        0x0000048F => 0x003FFFFF00036DFB, // VMX_TRUE_EXIT_CTLS
-        0x00000490 => 0x0000F3FF000011FB, // VMX_TRUE_ENTRY_CTLS
+        0x00000480 => VMX_BASIC,              // rev=1, size=1024, WB, TRUE controls
+        0x00000481 => VMX_PINBASED_CTLS,
+        0x00000482 => VMX_PROCBASED_CTLS,
+        0x00000483 => VMX_EXIT_CTLS,
+        0x00000484 => VMX_ENTRY_CTLS,
+        0x00000485 => 0x0000000000000160,     // VMX_MISC: LMA store, HLT and wait-for-SIPI activity states
+        0x00000486 => VMX_CR0_FIXED0,
+        0x00000487 => VMX_CR0_FIXED1,
+        0x00000488 => VMX_CR4_FIXED0,
+        0x00000489 => VMX_CR4_FIXED1,
+        0x0000048A => 0x000000000000002E,     // VMX_VMCS_ENUM
+        0x0000048B => VMX_PROCBASED_CTLS2,
+        0x0000048C => 0x00000F0106134141,     // VMX_EPT_VPID_CAP: exec-only, 4-level walk, UC, WB, 2MB, 1GB, INVEPT, INVVPID types 0-3
+        0x0000048D => VMX_TRUE_PINBASED_CTLS,
+        0x0000048E => VMX_TRUE_PROCBASED_CTLS,
+        0x0000048F => VMX_TRUE_EXIT_CTLS,
+        0x00000490 => VMX_TRUE_ENTRY_CTLS,
         0x00000491 => 0x0000000000000001, // VMX_VMFUNC: EPTP switching
         0x00000492 => 0x0000000000000000, // VMX_PROCBASED_CTLS3: no tertiary controls
         _ => __rdmsr(ecx),
@@ -2427,6 +2431,9 @@ function dispatch_2byte_gpr(op, pfx) = {
         3 => match dest {
           RM_mem(m) => {
             check_xsave_enabled(has_xsaves);
+            // "Enable XSAVES/XRSTORS" is not supported: #UD in VMX
+            // non-root operation (SDM Vol.3C §26.3).
+            if in_vmx_non_root then raise_UD();
             check_cr0_ts();
             if cur_cpl != 0 then raise_GP0();
             let mask : qword = v(32, RDX) @ v(32, RAX);
@@ -2448,6 +2455,9 @@ function dispatch_2byte_gpr(op, pfx) = {
         5 => match dest {
           RM_mem(m) => {
             check_xsave_enabled(has_xsaves);
+            // "Enable XSAVES/XRSTORS" is not supported: #UD in VMX
+            // non-root operation (SDM Vol.3C §26.3).
+            if in_vmx_non_root then raise_UD();
             check_cr0_ts();
             if cur_cpl != 0 then raise_GP0();
             let mask : qword = v(32, RDX) @ v(32, RAX);

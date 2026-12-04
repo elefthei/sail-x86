@@ -639,6 +639,34 @@ register DR7  : qword = 0x0000000000000400  // Debug control
 //                     SS load and holds external interrupts until after the
 //                     next instruction.
 register event_delivered : bool = false
+
+// Event bookkeeping for VMX (SDM Vol.3C §26.2, §28.2):
+//   next_event_type     — the interruption type of the next event handed
+//                         to deliver_exception, when the caller knows it
+//                         better than the EventKind: 4 software interrupt
+//                         (INT n), 5 privileged software exception (INT1),
+//                         6 software exception (INT3, INTO), or the type
+//                         of an event injected at VM entry;
+//   next_event_injected — that event is injected by VM entry, so the
+//                         exception bitmap does not apply to it;
+//   vectoring_info/err  — the event being delivered (IDT-vectoring
+//                         information format, valid bit 31), recorded by
+//                         a VM exit that interrupts its delivery;
+//   pf_prev_cr2         — CR2 before the last page fault set it;
+//   db_prev_dr6/dr7, db_exit_qual — DR6 and DR7 before the last debug
+//                         exception updated them, and the DR6 bits it
+//                         reported.
+// A #PF or #DB that causes a VM exit leaves CR2, DR6 and DR7 unchanged and
+// reports the address or the bits in the exit qualification instead.
+register next_event_type : option(bits(3)) = None()
+register next_event_injected : bool = false
+register vectoring_info : dword = 0x00000000
+register vectoring_err : dword = 0x00000000
+register vectoring_len : dword = 0x00000000
+register pf_prev_cr2 : qword = 0x0000000000000000
+register db_prev_dr6 : qword = 0x0000000000000000
+register db_prev_dr7 : qword = 0x0000000000000000
+register db_exit_qual : qword = 0x0000000000000000
 register ss_shadow : range(0, 2) = 0
 // STI delays maskable interrupts through the following instruction, but
 // unlike MOV SS it does not suppress debug traps.

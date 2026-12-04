@@ -22,6 +22,10 @@ val isla_elf_entry = impure "elf_entry" : unit -> int
 function translate_addr(linear, access) = linear
 function __check_pending_irq() = negate(1)
 function __check_pending_smi() = false
+// The MSRs that live in the emulator's MSR store (SYSENTER, PAT, DEBUGCTL,
+// which VM entry and exit load and save) read as 0.
+function __rdmsr(_) = zeros()
+function __wrmsr(_, _) = ()
 
 function fetch(n) = {
   let idx = unsigned(decode_pos - insn_start);

@@ -235,6 +235,16 @@ function update_accessed_dirty(pte_addr, pte, access) = {
   if set != zeros() then phys_set_bits_locked(acc_ttw, pte_addr, set)
 }
 
+// Raise #PF for a linear address: CR2 receives the address (the previous
+// value is kept for a VM exit, which leaves CR2 unchanged).
+val page_fault : forall ('a : Type). (qword, dword) -> 'a
+function page_fault(linear, err) = {
+  pf_prev_cr2 = CR2;
+  CR2 = linear;
+  throw Fault(EXN_PF, err);
+  exit()
+}
+
 // Page table walk.
 // Walks PML5 → PML4 → PDPT → PD → PT to translate a 64-bit linear address.
 // On success, returns the physical address.
@@ -261,16 +271,14 @@ function pt_walk(linear, access, table_base, level) = {
 
   // 3. Check Present bit
   if pte[0] == 0b0 then {
-    CR2 = linear;
-    throw Fault(EXN_PF, mk_pf_error(access, false, false))
+    page_fault(linear, mk_pf_error(access, false, false))
   };
 
   // 4. Check reserved bits
   //    PML5E and PML4E: PS (bit 7) must be 0 (reserved)
   //    PDPTE/PDE: PS=1 allowed for huge pages
   if (level == 4 | level == 3) & pte[7] == 0b1 then {
-    CR2 = linear;
-    throw Fault(EXN_PF, mk_pf_error(access, true, true))
+    page_fault(linear, mk_pf_error(access, true, true))
   };
 
   // 5. Check if this is a leaf entry
@@ -281,8 +289,7 @@ function pt_walk(linear, access, table_base, level) = {
   if is_leaf then {
     // 6. Permission check
     if ~(check_pte_permissions(pte, access)) then {
-      CR2 = linear;
-      throw Fault(EXN_PF, mk_pf_error(access, true, false))
+      page_fault(linear, mk_pf_error(access, true, false))
     };
 
     // 7. Update A/D bits
@@ -306,8 +313,7 @@ function pt_walk(linear, access, table_base, level) = {
     pt_walk(linear, access, next_base, level - 1)
   } else {
     // level 0 non-leaf = impossible (always leaf)
-    CR2 = linear;
-    throw Fault(EXN_PF, mk_pf_error(access, true, true))
+    page_fault(linear, mk_pf_error(access, true, true))
   }
 }
 termination_measure pt_walk(_, _, _, level) = level
@@ -331,21 +337,18 @@ function pt_walk_32(linear, access) = {
 
   // Check present
   if pde[0] == 0b0 then {
-    CR2 = linear;
-    throw Fault(EXN_PF, mk_pf_error(access, false, false))
+    page_fault(linear, mk_pf_error(access, false, false))
   };
 
   // Check permissions (R/W, U/S).  Implicit (descriptor-table) accesses
   // run at supervisor and bypass the U/S check regardless of CPL.
   if (access == PT_Write | access == PT_ImplicitWrite) & pde[1] == 0b0 then {
     if (cur_cpl == 3 & (access != PT_Implicit & access != PT_ImplicitWrite)) | CR0[16] == 0b1 then {
-      CR2 = linear;
-      throw Fault(EXN_PF, mk_pf_error(access, true, false))
+      page_fault(linear, mk_pf_error(access, true, false))
     }
   };
   if cur_cpl == 3 & (access != PT_Implicit & access != PT_ImplicitWrite) & pde[2] == 0b0 then {
-    CR2 = linear;
-    throw Fault(EXN_PF, mk_pf_error(access, true, false))
+    page_fault(linear, mk_pf_error(access, true, false))
   };
 
   // 4MB page (CR4.PSE=1 and PDE.PS=1)
@@ -365,20 +368,17 @@ function pt_walk_32(linear, access) = {
 
     // Check present
     if pte[0] == 0b0 then {
-      CR2 = linear;
-      throw Fault(EXN_PF, mk_pf_error(access, false, false))
+      page_fault(linear, mk_pf_error(access, false, false))
     };
 
     // Check permissions.  Implicit (descriptor-table) accesses bypass U/S.
     if (access == PT_Write | access == PT_ImplicitWrite) & pte[1] == 0b0 then {
       if (cur_cpl == 3 & (access != PT_Implicit & access != PT_ImplicitWrite)) | CR0[16] == 0b1 then {
-        CR2 = linear;
-        throw Fault(EXN_PF, mk_pf_error(access, true, false))
+        page_fault(linear, mk_pf_error(access, true, false))
       }
     };
     if cur_cpl == 3 & (access != PT_Implicit & access != PT_ImplicitWrite) & pte[2] == 0b0 then {
-      CR2 = linear;
-      throw Fault(EXN_PF, mk_pf_error(access, true, false))
+      page_fault(linear, mk_pf_error(access, true, false))
     };
 
     // Update A/D bits on PDE and PTE
@@ -408,8 +408,7 @@ function pt_walk_pae(linear, access) = {
   let pdpte : qword = phys_read_acc(acc_ttw, pdpte_addr);
 
   if pdpte[0] == 0b0 then {
-    CR2 = linear;
-    throw Fault(EXN_PF, mk_pf_error(access, false, false))
+    page_fault(linear, mk_pf_error(access, false, false))
   };
 
   // 2. PDE lookup: index = linear[29:21]
@@ -419,14 +418,12 @@ function pt_walk_pae(linear, access) = {
   let pde : qword = phys_read_acc(acc_ttw, pde_addr);
 
   if pde[0] == 0b0 then {
-    CR2 = linear;
-    throw Fault(EXN_PF, mk_pf_error(access, false, false))
+    page_fault(linear, mk_pf_error(access, false, false))
   };
 
   // Permission checks
   if ~(check_pte_permissions(pde, access)) then {
-    CR2 = linear;
-    throw Fault(EXN_PF, mk_pf_error(access, true, false))
+    page_fault(linear, mk_pf_error(access, true, false))
   };
 
   // 2MB page (PDE.PS=1)
@@ -442,13 +439,11 @@ function pt_walk_pae(linear, access) = {
     let pte : qword = phys_read_acc(acc_ttw, pte_addr);
 
     if pte[0] == 0b0 then {
-      CR2 = linear;
-      throw Fault(EXN_PF, mk_pf_error(access, false, false))
+      page_fault(linear, mk_pf_error(access, false, false))
     };
 
     if ~(check_pte_permissions(pte, access)) then {
-      CR2 = linear;
-      throw Fault(EXN_PF, mk_pf_error(access, true, false))
+      page_fault(linear, mk_pf_error(access, true, false))
     };
 
     // Update A/D on PDE and PTE

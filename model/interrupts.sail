@@ -536,24 +536,51 @@ function deliver_exception_fuel(fuel, vec, err_code, kind) = {
   // again once the frame is pushed.
   if kind == EV_Exception & is_fault_class(vec) then RF = 0b1;
 
-  // VMX exception bitmap check (SDM §25.2):
-  // If in VMX non-root and the exception vector's bit is set in the
-  // exception bitmap, cause a VM exit instead of delivering through IDT.
-  if in_vmx_non_root & vec <= 31 then {
-    if vmcs.exception_bitmap[vec] == 0b1 then {
-      // Qualification: bits 31:0 encode vector (7:0), type (10:8),
-      // error-code valid (bit 11), and NMI unblocking (bit 12).
-      let has_ec : bool = has_error_code(vec);
-      let int_type : bits(3) = if vec == 2 then 0b010 else 0b011; // NMI vs hardware exception
-      let qual : qword = zero_extend(to_bits(32, vec))
-                       | (zero_extend(int_type) << 8)
-                       | (if has_ec then 0x0000000000000800 else 0x0000000000000000);
-      // Also set exit_interruption_info and error code
-      vmcs.exit_interruption_info = to_bits(32, vec) | (zero_extend(int_type) << 8)
-                                  | (if has_ec then 0x00000800 else 0x00000000)
-                                  | 0x80000000;
+  // The interruption type (SDM Vol.3C Table 25-17): 0 external
+  // interrupt, 3 hardware exception, or what the caller recorded.
+  let typ : bits(3) = match next_event_type {
+    Some(t) => t,
+    None() => if kind == EV_ExternalInt then 0b000
+              else if kind == EV_SoftwareInt then 0b100 else 0b011,
+  };
+  let injected = next_event_injected;
+  next_event_type = None();
+  next_event_injected = false;
+  // An error code goes with a hardware exception that has one, outside
+  // real-address mode.
+  let has_ec : bool = typ == 0b011 & has_error_code(vec) & CR0[0] == 0b1;
+
+  // VMX exception bitmap (SDM Vol.3C §26.2): in VMX non-root operation an
+  // exception (hardware, INT1, INT3 or INTO; not INT n, an interrupt or an
+  // event injected by VM entry) whose bit is set causes a VM exit instead
+  // of delivery.  For #PF the bit is inverted unless the error code
+  // matches the page-fault error-code mask and match fields.  #PF and #DB
+  // leave CR2, DR6 and DR7 as they were and report the address or the
+  // debug-exception bits in the exit qualification (§28.2.1).
+  if in_vmx_non_root & vec <= 31 & ~(injected)
+     & (typ == 0b011 | typ == 0b101 | typ == 0b110) then {
+    let bit : bool = vmcs.exception_bitmap[vec] == 0b1;
+    let exits : bool =
+      if vec == EXN_PF then
+        bit == ((err_code & vmcs.page_fault_error_mask) == vmcs.page_fault_error_match)
+      else bit;
+    if exits then {
+      sw_return_rip = None();
+      let qual : qword =
+        if vec == EXN_PF then {
+          let addr = CR2;
+          CR2 = pf_prev_cr2;
+          addr
+        } else if vec == EXN_DB & typ == 0b011 then {
+          DR6 = db_prev_dr6;
+          DR7 = db_prev_dr7;
+          db_exit_qual
+        } else zeros();
+      vmcs.exit_interruption_info = 0x80000000 | (zero_extend(typ) << 8) | to_bits(32, vec)
+                                  | (if has_ec then 0x00000800 else 0x00000000);
       if has_ec then vmcs.exit_interruption_errcode = err_code;
-      vmcs.exit_instr_length = 0x00000000;
+      vmcs.exit_instr_length = if typ == 0b011 then zeros()
+                               else (decode_pos - insn_start)[31..0];
       throw VMExit(VMEXIT_EXCEPTION_NMI, qual)
     }
   };
@@ -600,8 +627,16 @@ function deliver_exception_fuel(fuel, vec, err_code, kind) = {
     };
 
     // Attempt delivery — catch faults and re-enter with escalation
+    // A VM exit during the delivery records the event being delivered
+    // as IDT-vectoring information (SDM Vol.3C §28.2.4).
+    vectoring_info = 0x80000000 | (zero_extend(typ) << 8) | to_bits(32, vec)
+                   | (if has_ec then 0x00000800 else 0x00000000);
+    vectoring_err = err_code;
+    vectoring_len = if injected then vmcs.entry_instr_length
+                    else (decode_pos - insn_start)[31..0];
     let delivered : bool = try {
       deliver_exception_inner(vec, err_code, kind);
+      vectoring_info = zeros();
       true
     } catch {
       Fault(vec2, err2) => {

@@ -596,7 +596,9 @@ function dispatch_opcode_2byte(opcode, pfx) = {
         // privilege check (SDM Vol.3A §7.9).
         let (reg, src) = fetch_modrm(pfx);
         let m : MemRef = match src { RM_mem(m) => m, RM_reg(_) => raise_UD() };
+        vmx_invpcid_ud();
         if cur_cpl != 0 then raise_GP0();
+        vmx_exit_if_invpcid();
         let desc : xmmword = read_mem(m);
         let inv_type : qword = v(reg);
         if unsigned(inv_type) > 3 then raise_GP0();
@@ -1901,6 +1903,7 @@ function decode_execute() = {
       204 => {
         if system_mode then {
           sw_return_rip = Some(decode_pos);
+          next_event_type = Some(0b110);
           deliver_exception(3, 0x00000000, EV_SoftwareInt);
           next_rip = Some(RIP)  // deliver_exception set RIP to handler
         } else {
@@ -1933,6 +1936,7 @@ function decode_execute() = {
         if OF == 0b1 then {
           if system_mode then {
             sw_return_rip = Some(decode_pos);
+            next_event_type = Some(0b110);
             deliver_exception(EXN_OF, 0x00000000, EV_SoftwareInt);
             next_rip = Some(RIP)
           } else {
@@ -2268,6 +2272,7 @@ function decode_execute() = {
       241 => {
         if system_mode then {
           sw_return_rip = Some(decode_pos);
+          next_event_type = Some(0b101);
           deliver_exception(EXN_DB, 0x00000000, EV_Exception);
           next_rip = Some(RIP)
         } else {

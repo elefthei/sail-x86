@@ -73,38 +73,128 @@ function vmx_tpr_shadow() = in_vmx_non_root & vmcs.primary_proc_controls[21] == 
 val read_vtpr : unit -> dword
 function read_vtpr() = mem_read_event(32, acc_implicit, vmcs.virtual_apic_page_addr + 0x0000000000000080)
 
+// VMX capability MSRs (SDM Vol.3C Appendix A), as RDMSR reports them and
+// as the VM-entry checks enforce them.  IA32_VMX_BASIC[55] = 1, so the
+// TRUE_*_CTLS MSRs govern the checks (Appendix A.2).  Bits 31:0 are the
+// allowed 0-settings (a 1 there means the control must be 1), bits 63:32
+// the allowed 1-settings.  Only controls that the model implements are
+// allowed to be 1:
+//   pin-based: external-interrupt and NMI exiting (no virtual NMIs or
+//     preemption timer);
+//   primary: no NMI-window, monitor-trap-flag, MWAIT, RDPMC or MONITOR
+//     exiting;
+//   secondary: EPT, RDTSCP, VPID, WBINVD exiting, unrestricted guest,
+//     INVPCID, VM functions;
+//   exit: no IA32_PERF_GLOBAL_CTRL load.  "Acknowledge interrupt on exit"
+//     must be 1: the platform hands the model an interrupt only by
+//     acknowledging it, so it cannot leave one pending in the APIC;
+//   entry: no IA32_PERF_GLOBAL_CTRL load, entry to SMM or dual-monitor
+//     deactivation.
+let VMX_BASIC              : qword = 0x0098040000000001
+let VMX_PINBASED_CTLS      : qword = 0x0000001F00000016
+let VMX_PROCBASED_CTLS     : qword = 0xD7B9F3FE0401E172
+let VMX_EXIT_CTLS          : qword = 0x003FEFFF0003EDFF
+let VMX_ENTRY_CTLS         : qword = 0x0000D3FF000011FF
+let VMX_TRUE_PINBASED_CTLS : qword = 0x0000001F00000016
+let VMX_TRUE_PROCBASED_CTLS : qword = 0xD7B9F3FE04006172
+let VMX_TRUE_EXIT_CTLS     : qword = 0x003FEFFF0003EDFB
+let VMX_TRUE_ENTRY_CTLS    : qword = 0x0000D3FF000011FB
+let VMX_PROCBASED_CTLS2    : qword = 0x000030EA00000000
+let VMX_CR0_FIXED0         : qword = 0x0000000080000021  // PE NE PG
+let VMX_CR0_FIXED1         : qword = 0x00000000FFFFFFFF
+let VMX_CR4_FIXED0         : qword = 0x0000000000002000  // VMXE
+// The CR4 bits that MOV to CR4 accepts (insn_baseline.sail).
+let VMX_CR4_FIXED1         : qword = 0x000000011BFF7FFF
+
+// A control field satisfies a capability MSR: every must-be-1 bit set and
+// no bit set that is not allowed to be 1 (SDM Vol.3C §27.2.1.1).
+val vmx_ctls_ok : (dword, qword) -> bool
+function vmx_ctls_ok(value, cap) =
+  (value & cap[31..0]) == cap[31..0] & (value & ~(cap[63..32])) == zeros()
+
+// CR0/CR4 against the fixed-bit MSRs (SDM Vol.3C Appendix A.7, A.8).
+val vmx_cr_fixed_ok : (qword, qword, qword) -> bool
+function vmx_cr_fixed_ok(value, fixed0, fixed1) =
+  (value & fixed0) == fixed0 & (value & ~(fixed1)) == zeros()
+
+// A physical address within MAXPHYADDR (39 bits).
+val vmx_phys_ok : qword -> bool
+function vmx_phys_ok(pa) = pa[63..39] == zeros()
+
+// A VM-exit or VM-entry MSR area: 16-byte aligned, and its last byte
+// within MAXPHYADDR (SDM Vol.3C §27.2.1.2, §27.2.1.3).
+val vmx_msr_area_ok : (qword, dword) -> bool
+function vmx_msr_area_ok(addr, count) =
+  count == zeros() | (addr[3..0] == 0x0 & vmx_phys_ok(addr)
+    & vmx_phys_ok(addr + (zero_extend(count) << 4) - 1))
+
+// The VM-entry interruption-information field of a valid event (SDM
+// Vol.3C §27.2.1.3): no reserved type (1, or 7 without the monitor trap
+// flag); NMI vector 2; hardware exception vector at most 31; an error code
+// exactly for a hardware exception that has one, outside unrestricted
+// real mode, with bits 31:16 clear; reserved bits 30:12 clear; an
+// instruction length of 1 to 15 for a software interrupt or exception.
+val vmx_injection_ok : unit -> bool
+function vmx_injection_ok() = {
+  let info = vmcs.entry_interruption_info;
+  let vec : bits(8) = info[7..0];
+  let typ : bits(3) = info[10..8];
+  let unrestricted : bool = vmcs.primary_proc_controls[31] == 0b1
+                          & vmcs.secondary_proc_controls[7] == 0b1;
+  let wants_ec : bool =
+    (~(unrestricted) | vmcs.guest_cr0[0] == 0b1) & typ == 0b011
+    & (vec == 0x08 | vec == 0x0A | vec == 0x0B | vec == 0x0C | vec == 0x0D
+       | vec == 0x0E | vec == 0x11);
+  let len = unsigned(vmcs.entry_instr_length);
+  ~(typ == 0b001 | typ == 0b111)
+  & (typ != 0b010 | vec == 0x02)
+  & (typ != 0b011 | unsigned(vec) <= 31)
+  & ((info[11] == 0b1) == wants_ec)
+  & (info[11] == 0b0 | vmcs.entry_exception_errcode[31..16] == zeros())
+  & info[30..12] == zeros()
+  & (~(typ == 0b100 | typ == 0b101 | typ == 0b110) | (1 <= len & len <= 15))
+}
+
+// A valid IA32_PAT value: every entry a memory type 0, 1, 4, 5, 6 or 7
+// (SDM Vol.3C §27.2.2, §27.3.1.1).
+val vmx_pat_ok : qword -> bool
+function vmx_pat_ok(pat) = {
+  var ok : bool = true;
+  foreach (i from 0 to 7) {
+    let t : bits(8) = pat[8 * i + 7 .. 8 * i];
+    if ~(t == 0x00 | t == 0x01 | t == 0x04 | t == 0x05 | t == 0x06 | t == 0x07) then
+      ok = false
+  };
+  ok
+}
+
 // Check VM-execution control fields, VM-exit controls, VM-entry controls.
-// SDM §27.2.1: Checks on VMX Controls.
+// SDM Vol.3C §27.2.1: Checks on VMX Controls.
 val check_vmentry_controls : unit -> bool
 function check_vmentry_controls() = {
   let pin = vmcs.pin_based_controls;
   let proc1 = vmcs.primary_proc_controls;
   let exit_ctl = vmcs.exit_controls;
   let entry_ctl = vmcs.entry_controls;
+  // With "activate secondary controls" 0 the secondary controls are not
+  // checked and act as 0 (SDM §25.6.2).
+  let sec : dword = if proc1[31] == 0b1 then vmcs.secondary_proc_controls else zeros();
 
-  // Pin-based controls: bits 1, 2, 4-6 are reserved and must be 0
-  // (simplified — real hardware checks against IA32_VMX_PINBASED_CTLS MSR)
-
-  // If "activate secondary controls" (bit 31) is 0, secondary controls
-  // must be treated as 0 (SDM §24.6.2).
-
-  // VM-exit controls: "host address-space size" (bit 9) must be consistent
-  // with IA-32e mode. If host EFER.LMA will be set, bit 9 must be 1.
-  // (We check this in host state checks instead.)
+  if ~(vmx_ctls_ok(pin, VMX_TRUE_PINBASED_CTLS)) then return false;
+  if ~(vmx_ctls_ok(proc1, VMX_TRUE_PROCBASED_CTLS)) then return false;
+  if ~(vmx_ctls_ok(sec, VMX_PROCBASED_CTLS2)) then return false;
+  if ~(vmx_ctls_ok(exit_ctl, VMX_TRUE_EXIT_CTLS)) then return false;
+  if ~(vmx_ctls_ok(entry_ctl, VMX_TRUE_ENTRY_CTLS)) then return false;
 
   // CR3-target count must not exceed 4 (SDM §27.2.1.1)
   if unsigned(vmcs.cr3_target_count) > 4 then return false;
 
-  // If "use I/O bitmaps" (bit 25), bitmap addresses must be 4KB-aligned
+  // I/O and MSR bitmap addresses: 4-KByte aligned, within MAXPHYADDR
   if proc1[25] == 0b1 then {
-    if vmcs.io_bitmap_a[11..0] != 0x000 then return false;
-    if vmcs.io_bitmap_b[11..0] != 0x000 then return false
+    if ~(vmx_valid_region_addr(vmcs.io_bitmap_a)) then return false;
+    if ~(vmx_valid_region_addr(vmcs.io_bitmap_b)) then return false
   };
-
-  // If "use MSR bitmaps" (bit 28), bitmap address must be 4KB-aligned
-  if proc1[28] == 0b1 then {
-    if vmcs.msr_bitmap[11..0] != 0x000 then return false
-  };
+  if proc1[28] == 0b1 & ~(vmx_valid_region_addr(vmcs.msr_bitmap)) then return false;
 
   // If "use TPR shadow" (bit 21) (SDM Vol.3C §27.2.1.1): the virtual-APIC
   // address must be 4-KByte aligned; without virtual-interrupt delivery
@@ -112,92 +202,89 @@ function check_vmentry_controls() = {
   // "virtualize APIC accesses" (not supported) the TPR threshold[3:0] must
   // not exceed VTPR[7:4].
   if proc1[21] == 0b1 then {
-    if vmcs.virtual_apic_page_addr[11..0] != 0x000 then return false;
+    if ~(vmx_valid_region_addr(vmcs.virtual_apic_page_addr)) then return false;
     if vmcs.tpr_threshold[31..4] != zeros() then return false;
     let vtpr = read_vtpr();
     if unsigned(vmcs.tpr_threshold[3..0]) > unsigned(vtpr[7..4]) then return false
   };
 
-  // VM-entry interruption info: if valid (bit 31), type must be consistent
-  if vmcs.entry_interruption_info[31] == 0b1 then {
-    let int_type : bits(3) = vmcs.entry_interruption_info[10..8];
-    // Type 1 (reserved) is invalid
-    if int_type == 0b001 then return false
-  };
-
-  // EPT and VM-function controls (SDM §26.2.1.1)
-  let sec : dword = if proc1[31] == 0b1 then vmcs.secondary_proc_controls else zeros();
+  // EPT, VPID and VM-function controls (SDM §27.2.1.1)
   if sec[1] == 0b1 & ~(valid_eptp(vmcs.ept_pointer)) then return false;
+  if sec[5] == 0b1 & vmcs.vpid == 0x0000 then return false;
+  if sec[7] == 0b1 & sec[1] == 0b0 then return false;
   if sec[13] == 0b1 then {
     if vmcs.vm_function_controls[63..1] != zeros() then return false;
     if vmcs.vm_function_controls[0] == 0b1
        & (sec[1] == 0b0 | ~(vmx_valid_region_addr(vmcs.eptp_list_address))) then return false
   };
 
+  // VM-exit and VM-entry MSR areas: 16-byte aligned, last byte within
+  // MAXPHYADDR (SDM §27.2.1.2, §27.2.1.3)
+  if ~(vmx_msr_area_ok(vmcs.exit_msr_store_addr, vmcs.exit_msr_store_count)) then return false;
+  if ~(vmx_msr_area_ok(vmcs.exit_msr_load_addr, vmcs.exit_msr_load_count)) then return false;
+  if ~(vmx_msr_area_ok(vmcs.entry_msr_load_addr, vmcs.entry_msr_load_count)) then return false;
+
+  // VM-entry event injection (SDM §27.2.1.3)
+  if vmcs.entry_interruption_info[31] == 0b1 & ~(vmx_injection_ok()) then return false;
+
   true
 }
 
-// Check guest-state area (SDM §27.2.3).
+// Guest-state checks (SDM Vol.3C §27.3.1).
 val valid_vm86_segment : (word, qword, dword, dword) -> bool
 function valid_vm86_segment(selector, base, limit, access) =
   base == (zero_extend(64, selector) << 4) & limit == 0x0000FFFF & access == 0x000000F3
 
-val check_vmentry_guest_state : unit -> bool
-function check_vmentry_guest_state() = {
-  let entry_ctl = vmcs.entry_controls;
+// Access-rights bits common to the usable segment registers other than in
+// virtual-8086 mode: present, reserved bits 11:8 and 31:17 clear, and the
+// granularity consistent with the limit (SDM §27.3.1.2).
+val vmx_seg_common_ok : (dword, dword) -> bool
+function vmx_seg_common_ok(limit, access) =
+  access[7] == 0b1 & access[11..8] == 0x0 & access[31..17] == zeros()
+  & (limit[11..0] == 0xFFF | access[15] == 0b0)
+  & (limit[31..20] == 0x000 | access[15] == 0b1)
 
-  // CR0 and CR4 fixed bits (SDM §27.3.1.1); with unrestricted guest,
-  // PE and PG need not be set.
-  let unrestricted : bool = vmcs.primary_proc_controls[31] == 0b1
-                          & vmcs.secondary_proc_controls[7] == 0b1;
-  let cr0_fixed0 : qword = if unrestricted then 0x0000000000000020  // NE
-                            else 0x0000000080000021;  // PE NE PG
-  if (vmcs.guest_cr0 & cr0_fixed0) != cr0_fixed0 then return false;
-  if vmcs.guest_cr0[63..32] != zeros() then return false;
-  if vmcs.guest_cr4[13] == 0b0 then return false;  // VMXE
-  if vmcs.guest_cr4[63..32] != zeros() then return false;
+// DS, ES, FS or GS: when usable, an accessed data or readable code
+// segment, S = 1, and outside unrestricted guest a DPL not below the RPL
+// for data and nonconforming code.
+val vmx_data_seg_ok : (word, dword, dword, bool) -> bool
+function vmx_data_seg_ok(sel, limit, access, unrestricted) =
+  access[16] == 0b1
+  | (access[0] == 0b1 & (access[3] == 0b0 | access[1] == 0b1) & access[4] == 0b1
+     & (unrestricted | access[3..2] == 0b11 | unsigned(access[6..5]) >= unsigned(sel[1..0]))
+     & vmx_seg_common_ok(limit, access))
 
-  // IA-32e mode guest requires CR4.PAE; without it CR4.PCIDE must be 0
-  if entry_ctl[9] == 0b1 & vmcs.guest_cr4[5] == 0b0 then return false;
-  if entry_ctl[9] == 0b0 & vmcs.guest_cr4[17] == 0b1 then return false;
+val check_vmentry_guest_segments : (bool, bool, bool) -> bool
+function check_vmentry_guest_segments(ia32e, unrestricted, vm86) = {
+  let cs_ar = vmcs.guest_cs_access;
+  let ss_ar = vmcs.guest_ss_access;
+  let tr_ar = vmcs.guest_tr_access;
+  let ldtr_ar = vmcs.guest_ldtr_access;
+  let ldtr_usable : bool = ldtr_ar[16] == 0b0;
 
-  // CR0.PG=1 requires CR0.PE=1 (SDM §27.2.3.1)
-  if vmcs.guest_cr0[31] == 0b1 & vmcs.guest_cr0[0] == 0b0 then return false;
+  // Selectors
+  if vmcs.guest_tr_selector[2] == 0b1 then return false;
+  if ldtr_usable & vmcs.guest_ldtr_selector[2] == 0b1 then return false;
+  if ~(vm86) & ~(unrestricted)
+     & vmcs.guest_ss_selector[1..0] != vmcs.guest_cs_selector[1..0] then return false;
 
-  // IA-32e mode consistency (SDM §27.2.3.1):
-  // If entry controls bit 9 (IA-32e mode guest) = 1:
-  //   guest EFER.LMA must be 1, CR0.PG must be 1
-  // If entry controls bit 9 = 0:
-  //   guest EFER.LMA must be 0
-  if entry_ctl[9] == 0b1 then {
-    if vmcs.guest_efer[10] == 0b0 then return false;  // LMA must be 1
-    if vmcs.guest_cr0[31] == 0b0 then return false     // PG must be 1
-  } else {
-    if vmcs.guest_efer[10] == 0b1 then return false    // LMA must be 0
-  };
+  // Bases
+  if ~(is_canonical_linear(vmcs.guest_tr_base)) then return false;
+  if ~(is_canonical_linear(vmcs.guest_fs_base)) then return false;
+  if ~(is_canonical_linear(vmcs.guest_gs_base)) then return false;
+  if ldtr_usable & ~(is_canonical_linear(vmcs.guest_ldtr_base)) then return false;
+  if vmcs.guest_cs_base[63..32] != zeros() then return false;
+  if ss_ar[16] == 0b0 & vmcs.guest_ss_base[63..32] != zeros() then return false;
+  if vmcs.guest_ds_access[16] == 0b0 & vmcs.guest_ds_base[63..32] != zeros() then return false;
+  if vmcs.guest_es_access[16] == 0b0 & vmcs.guest_es_base[63..32] != zeros() then return false;
 
-  // RFLAGS checks (SDM §27.2.3.2):
-  // Bit 1 must be 1 (reserved, always 1)
-  if vmcs.guest_rflags[1] == 0b0 then return false;
-  // Bits 63:22 must be 0
-  if vmcs.guest_rflags[63..22] != zeros() then return false;
-
-  // If IA-32e mode guest, VM flag (bit 17) must be 0
-  if entry_ctl[9] == 0b1 & vmcs.guest_rflags[17] == 0b1 then return false;
-
-  // Activity state checks (SDM §27.2.3.4):
-  // Must be 0 (active), 1 (HLT) or 3 (wait-for-SIPI); shutdown (2) is
-  // not supported.
-  if unsigned(vmcs.guest_activity_state) > 3 |
-     vmcs.guest_activity_state == 0x00000002 then return false;
-
-  // VM86 uses fixed segment caches, including a data-type CS cache
-  // (SDM Vol.3C, Checks on Guest Segment Registers).
-  if vmcs.guest_rflags[17] == bitone then {
+  if vm86 then {
+    // Virtual-8086 mode uses fixed segment caches, including a data-type
+    // CS cache.
     if ~(valid_vm86_segment(vmcs.guest_cs_selector, vmcs.guest_cs_base,
-                           vmcs.guest_cs_limit, vmcs.guest_cs_access)) then return false;
+                           vmcs.guest_cs_limit, cs_ar)) then return false;
     if ~(valid_vm86_segment(vmcs.guest_ss_selector, vmcs.guest_ss_base,
-                           vmcs.guest_ss_limit, vmcs.guest_ss_access)) then return false;
+                           vmcs.guest_ss_limit, ss_ar)) then return false;
     if ~(valid_vm86_segment(vmcs.guest_ds_selector, vmcs.guest_ds_base,
                            vmcs.guest_ds_limit, vmcs.guest_ds_access)) then return false;
     if ~(valid_vm86_segment(vmcs.guest_es_selector, vmcs.guest_es_base,
@@ -207,69 +294,225 @@ function check_vmentry_guest_state() = {
     if ~(valid_vm86_segment(vmcs.guest_gs_selector, vmcs.guest_gs_base,
                            vmcs.guest_gs_limit, vmcs.guest_gs_access)) then return false
   } else {
-    // CS type must be a code segment (type bit 3 = 1, S = 1).
-    if vmcs.guest_cs_access[3] == bitzero then return false;
-    if vmcs.guest_cs_access[4] == bitzero then return false
+    // CS: accessed code (or, with unrestricted guest, accessed read/write
+    // data), S = 1, present, DPL per type, never unusable.
+    let cs_type = cs_ar[3..0];
+    let ss_dpl = unsigned(ss_ar[6..5]);
+    let cs_dpl = unsigned(cs_ar[6..5]);
+    if ~(cs_type == 0x9 | cs_type == 0xB | cs_type == 0xD | cs_type == 0xF
+         | (unrestricted & cs_type == 0x3)) then return false;
+    if cs_ar[4] == 0b0 | cs_ar[16] == 0b1 then return false;
+    if ~(vmx_seg_common_ok(vmcs.guest_cs_limit, cs_ar)) then return false;
+    if cs_type == 0x3 & cs_dpl != 0 then return false;
+    if (cs_type == 0x9 | cs_type == 0xB) & cs_dpl != ss_dpl then return false;
+    if (cs_type == 0xD | cs_type == 0xF) & cs_dpl > ss_dpl then return false;
+    if ia32e & cs_ar[13] == 0b1 & cs_ar[14] == 0b1 then return false;
+
+    // SS: when usable, read/write data with S = 1; its DPL is the RPL
+    // outside unrestricted guest, and 0 for a data-type CS or in real
+    // mode.
+    if ss_ar[16] == 0b0 then {
+      if ~(ss_ar[3..0] == 0x3 | ss_ar[3..0] == 0x7) | ss_ar[4] == 0b0 then return false;
+      if ~(vmx_seg_common_ok(vmcs.guest_ss_limit, ss_ar)) then return false
+    };
+    if ~(unrestricted) & ss_dpl != unsigned(vmcs.guest_ss_selector[1..0]) then return false;
+    if (cs_type == 0x3 | vmcs.guest_cr0[0] == 0b0) & ss_dpl != 0 then return false;
+
+    if ~(vmx_data_seg_ok(vmcs.guest_ds_selector, vmcs.guest_ds_limit,
+                         vmcs.guest_ds_access, unrestricted)) then return false;
+    if ~(vmx_data_seg_ok(vmcs.guest_es_selector, vmcs.guest_es_limit,
+                         vmcs.guest_es_access, unrestricted)) then return false;
+    if ~(vmx_data_seg_ok(vmcs.guest_fs_selector, vmcs.guest_fs_limit,
+                         vmcs.guest_fs_access, unrestricted)) then return false;
+    if ~(vmx_data_seg_ok(vmcs.guest_gs_selector, vmcs.guest_gs_limit,
+                         vmcs.guest_gs_access, unrestricted)) then return false
   };
 
-  // VMCS link pointer: if not 0xFFFFFFFFFFFFFFFF, must be 4KB-aligned
-  if vmcs.guest_vmcs_link_pointer != 0xFFFFFFFFFFFFFFFF then {
-    if vmcs.guest_vmcs_link_pointer[11..0] != 0x000 then return false
+  // TR: a busy TSS (64-bit, or also 16-bit outside IA-32e mode), S = 0,
+  // usable.
+  let tr_type = tr_ar[3..0];
+  if ~(tr_type == 0xB | (~(ia32e) & tr_type == 0x3)) then return false;
+  if tr_ar[4] == 0b1 | tr_ar[16] == 0b1 then return false;
+  if ~(vmx_seg_common_ok(vmcs.guest_tr_limit, tr_ar)) then return false;
+
+  // LDTR: when usable, an LDT descriptor with S = 0.
+  if ldtr_usable then {
+    if ldtr_ar[3..0] != 0x2 | ldtr_ar[4] == 0b1 then return false;
+    if ~(vmx_seg_common_ok(vmcs.guest_ldtr_limit, ldtr_ar)) then return false
+  };
+
+  // GDTR and IDTR (§27.3.1.3)
+  if ~(is_canonical_linear(vmcs.guest_gdtr_base)) then return false;
+  if ~(is_canonical_linear(vmcs.guest_idtr_base)) then return false;
+  if vmcs.guest_gdtr_limit[31..16] != zeros() then return false;
+  if vmcs.guest_idtr_limit[31..16] != zeros() then return false;
+
+  true
+}
+
+val check_vmentry_guest_state : unit -> bool
+function check_vmentry_guest_state() = {
+  let entry_ctl = vmcs.entry_controls;
+  let ia32e : bool = entry_ctl[9] == 0b1;
+  let load_debug : bool = entry_ctl[2] == 0b1;
+  let unrestricted : bool = vmcs.primary_proc_controls[31] == 0b1
+                          & vmcs.secondary_proc_controls[7] == 0b1;
+  let cr0 = vmcs.guest_cr0;
+  let cr4 = vmcs.guest_cr4;
+  let rflags = vmcs.guest_rflags;
+  let vm86 : bool = rflags[17] == 0b1;
+
+  // Control registers, debug registers and MSRs (§27.3.1.1).  With
+  // unrestricted guest, PE and PG need not be set.
+  let cr0_fixed0 : qword = if unrestricted then VMX_CR0_FIXED0 & 0xFFFFFFFF7FFFFFFE
+                            else VMX_CR0_FIXED0;
+  if ~(vmx_cr_fixed_ok(cr0, cr0_fixed0, VMX_CR0_FIXED1)) then return false;
+  if cr0[31] == 0b1 & cr0[0] == 0b0 then return false;
+  if ~(vmx_cr_fixed_ok(cr4, VMX_CR4_FIXED0, VMX_CR4_FIXED1)) then return false;
+  if load_debug then {
+    if (vmcs.guest_debugctl & 0xFFFFFFFFFFFF003C) != zeros() then return false;
+    if vmcs.guest_dr7[63..32] != zeros() then return false
+  };
+  if ia32e & (cr0[31] == 0b0 | cr4[5] == 0b0) then return false;
+  if ~(ia32e) & cr4[17] == 0b1 then return false;
+  if ~(vmx_phys_ok(vmcs.guest_cr3)) then return false;
+  if ~(is_canonical_linear(vmcs.guest_sysenter_esp)) then return false;
+  if ~(is_canonical_linear(vmcs.guest_sysenter_eip)) then return false;
+  if entry_ctl[14] == 0b1 & ~(vmx_pat_ok(vmcs.guest_pat)) then return false;
+  if entry_ctl[15] == 0b1 then {
+    let efer = vmcs.guest_efer;
+    if (efer & 0xFFFFFFFFFFFFF2FE) != zeros() then return false;
+    if (efer[10] == 0b1) != ia32e then return false;
+    if cr0[31] == 0b1 & efer[8] != efer[10] then return false
+  };
+
+  // Segments, GDTR and IDTR (§27.3.1.2, §27.3.1.3)
+  if ~(check_vmentry_guest_segments(ia32e, unrestricted, vm86)) then return false;
+
+  // RIP and RFLAGS (§27.3.1.4)
+  let cs_l : bool = vmcs.guest_cs_access[13] == 0b1;
+  if ia32e & cs_l then {
+    if ~(is_canonical_linear(vmcs.guest_rip)) then return false
+  } else {
+    if vmcs.guest_rip[63..32] != zeros() then return false
+  };
+  if (rflags & 0xFFFFFFFFFFC0802A) != 0x0000000000000002 then return false;
+  if vm86 & (ia32e | cr0[0] == 0b0) then return false;
+  let info = vmcs.entry_interruption_info;
+  let injecting : bool = info[31] == 0b1;
+  let inj_type : bits(3) = info[10..8];
+  let inj_vec : bits(8) = info[7..0];
+  let inj_extint : bool = injecting & inj_type == 0b000;
+  let inj_nmi : bool = injecting & inj_type == 0b010;
+  if inj_extint & rflags[9] == 0b0 then return false;
+
+  // Non-register state (§27.3.1.5).  Activity states: active, HLT and
+  // wait-for-SIPI (IA32_VMX_MISC[8:6]); HLT needs SS.DPL 0 and admits
+  // only external interrupts, NMIs, #DB and #MC; wait-for-SIPI admits no
+  // event.
+  let activity = vmcs.guest_activity_state;
+  if ~(activity == 0x00000000 | activity == 0x00000001 | activity == 0x00000003) then
+    return false;
+  if activity == 0x00000001 then {
+    if vmcs.guest_ss_access[6..5] != 0b00 then return false;
+    if injecting & ~(inj_type == 0b000 | inj_type == 0b010
+                    | (inj_type == 0b011 & (inj_vec == 0x01 | inj_vec == 0x12))) then
+      return false
+  };
+  if activity == 0x00000003 & injecting then return false;
+
+  // Interruptibility state: bits 31:4 reserved (no SGX); not both STI and
+  // MOV SS blocking; STI blocking needs IF; no blocking by STI or MOV SS
+  // in a non-active state or with an injected external interrupt; no MOV
+  // SS blocking (nor NMI blocking, without virtual NMIs) with an injected
+  // NMI; no SMI blocking outside SMM.  Whether STI blocking may accompany
+  // an injected NMI is model-specific (§27.3.1.5), so either outcome is
+  // possible.
+  let intr = vmcs.guest_interruptibility;
+  let sti_blk : bool = intr[0] == 0b1;
+  let movss_blk : bool = intr[1] == 0b1;
+  if intr[31..4] != zeros() then return false;
+  if sti_blk & movss_blk then return false;
+  if sti_blk & rflags[9] == 0b0 then return false;
+  if (sti_blk | movss_blk) & activity != 0x00000000 then return false;
+  if inj_extint & (sti_blk | movss_blk) then return false;
+  if inj_nmi & (movss_blk | intr[3] == 0b1) then return false;
+  if inj_nmi & sti_blk & (undefined : bool) then return false;
+  if intr[2] == 0b1 then return false;
+
+  // Pending debug exceptions: B3-B0, enabled breakpoint and BS only; in a
+  // blocking or HLT state BS is set exactly for a pending single step
+  // (TF = 1 and IA32_DEBUGCTL.BTF = 0).
+  let pend = vmcs.guest_pending_dbg_exc;
+  if (pend & 0xFFFFFFFFFFFFAFF0) != zeros() then return false;
+  if sti_blk | movss_blk | activity == 0x00000001 then {
+    let debugctl : qword = if load_debug then vmcs.guest_debugctl else __rdmsr(0x000001D9);
+    let single_step : bool = rflags[8] == 0b1 & debugctl[1] == 0b0;
+    if (pend[14] == 0b1) != single_step then return false
   };
 
   true
 }
 
-// Check host-state area (SDM §27.2.2).
+// The VMCS link pointer (§27.3.1.5): either all ones, or the 4-KByte
+// aligned address of a region that starts with the VMCS revision
+// identifier and a clear shadow-VMCS indicator (no VMCS shadowing).
+val check_vmentry_link_pointer : unit -> bool
+function check_vmentry_link_pointer() = {
+  let link = vmcs.guest_vmcs_link_pointer;
+  link == ones()
+  | (vmx_valid_region_addr(link) & phys_read(32, link) == VMCS_REVISION_ID)
+}
+
+// Host-state checks (SDM Vol.3C §27.2.2-§27.2.4).
 val check_vmentry_host_state : unit -> bool
 function check_vmentry_host_state() = {
-  // Host CR0: PE (bit 0) and NE (bit 5) must be set
-  // (These are always-set bits per IA32_VMX_CR0_FIXED0)
-  if vmcs.host_cr0[0] == 0b0 then return false;
+  let host64 : bool = vmcs.exit_controls[9] == 0b1;
 
-  // Host CR4: reserved bits check (simplified)
-  // VMXE (bit 13) must be set in host CR4
-  if vmcs.host_cr4[13] == 0b0 then return false;
-
-  // Host CS and TR selectors must not be 0x0000 (SDM §27.2.2)
-  if vmcs.host_cs_selector == 0x0000 then return false;
-  if vmcs.host_tr_selector == 0x0000 then return false;
-
-  // Host SS selector must not be 0 unless "host address-space size" = 1
-  // (64-bit host can have SS=0)
-  if vmcs.exit_controls[9] == 0b0 & vmcs.host_ss_selector == 0x0000 then
-    return false;
-
-  // Selector RPL and TI must be 0 for all host segment selectors
-  if vmcs.host_cs_selector[2..0] != 0b000 then return false;
-  if vmcs.host_ss_selector[2..0] != 0b000 & vmcs.host_ss_selector != 0x0000 then
-    return false;
-  if vmcs.host_ds_selector[2..0] != 0b000 & vmcs.host_ds_selector != 0x0000 then
-    return false;
-  if vmcs.host_es_selector[2..0] != 0b000 & vmcs.host_es_selector != 0x0000 then
-    return false;
-  if vmcs.host_fs_selector[2..0] != 0b000 & vmcs.host_fs_selector != 0x0000 then
-    return false;
-  if vmcs.host_gs_selector[2..0] != 0b000 & vmcs.host_gs_selector != 0x0000 then
-    return false;
-  if vmcs.host_tr_selector[2..0] != 0b000 then return false;
-
-  // Host address-space size (exit controls bit 9):
-  // If 1 (64-bit host): host EFER.LMA and EFER.LME must be set,
-  //   CS.L (implied) must be set.
-  // If 0 (32-bit host): host EFER.LMA and EFER.LME must be clear.
-  if vmcs.exit_controls[9] == 0b1 then {
-    // 64-bit host
-    if vmcs.host_efer[10] == 0b0 then return false;  // LMA
-    if vmcs.host_efer[8] == 0b0 then return false     // LME
-  } else {
-    // 32-bit host — should not have LMA/LME
-    if vmcs.host_efer[10] == 0b1 then return false;
-    if vmcs.host_efer[8] == 0b1 then return false
+  // Control registers and MSRs (§27.2.2)
+  if ~(vmx_cr_fixed_ok(vmcs.host_cr0, VMX_CR0_FIXED0, VMX_CR0_FIXED1)) then return false;
+  if ~(vmx_cr_fixed_ok(vmcs.host_cr4, VMX_CR4_FIXED0, VMX_CR4_FIXED1)) then return false;
+  if ~(vmx_phys_ok(vmcs.host_cr3)) then return false;
+  if ~(is_canonical_linear(vmcs.host_sysenter_esp)) then return false;
+  if ~(is_canonical_linear(vmcs.host_sysenter_eip)) then return false;
+  if vmcs.exit_controls[19] == 0b1 & ~(vmx_pat_ok(vmcs.host_pat)) then return false;
+  if vmcs.exit_controls[21] == 0b1 then {
+    // Only SCE, LME, LMA and NXE are defined; LMA and LME match the
+    // host address-space size.
+    if (vmcs.host_efer & 0xFFFFFFFFFFFFF2FE) != zeros() then return false;
+    if (vmcs.host_efer[10] == 0b1) != host64 then return false;
+    if (vmcs.host_efer[8] == 0b1) != host64 then return false
   };
 
-  // Host RIP must be canonical in 64-bit mode
-  // (simplified: we trust the host to set valid values)
+  // Segment and descriptor-table registers (§27.2.3): RPL and TI clear;
+  // CS and TR not null, nor SS for a 32-bit host; canonical bases.
+  if vmcs.host_es_selector[2..0] != 0b000 then return false;
+  if vmcs.host_cs_selector[2..0] != 0b000 then return false;
+  if vmcs.host_ss_selector[2..0] != 0b000 then return false;
+  if vmcs.host_ds_selector[2..0] != 0b000 then return false;
+  if vmcs.host_fs_selector[2..0] != 0b000 then return false;
+  if vmcs.host_gs_selector[2..0] != 0b000 then return false;
+  if vmcs.host_tr_selector[2..0] != 0b000 then return false;
+  if vmcs.host_cs_selector == 0x0000 then return false;
+  if vmcs.host_tr_selector == 0x0000 then return false;
+  if ~(host64) & vmcs.host_ss_selector == 0x0000 then return false;
+  if ~(is_canonical_linear(vmcs.host_fs_base)) then return false;
+  if ~(is_canonical_linear(vmcs.host_gs_base)) then return false;
+  if ~(is_canonical_linear(vmcs.host_gdtr_base)) then return false;
+  if ~(is_canonical_linear(vmcs.host_idtr_base)) then return false;
+  if ~(is_canonical_linear(vmcs.host_tr_base)) then return false;
+
+  // Address-space size (§27.2.4): a 64-bit host exactly when VM entry
+  // starts in IA-32e mode; only a 64-bit host can enter an IA-32e guest.
+  if host64 != (EFER[10] == 0b1) then return false;
+  if host64 then {
+    if vmcs.host_cr4[5] == 0b0 then return false;  // PAE
+    if ~(is_canonical_linear(vmcs.host_rip)) then return false
+  } else {
+    if vmcs.entry_controls[9] == 0b1 then return false;
+    if vmcs.host_cr4[17] == 0b1 then return false;  // PCIDE
+    if vmcs.host_rip[63..32] != zeros() then return false
+  };
 
   true
 }
@@ -303,59 +546,78 @@ function vm_exit_load_host(reason, qual) = {
   vmcs.exit_reason = reason;
   vmcs.exit_qualification = qual;
 
-  // --- Load host state from VMCS ---
-  CR0 = vmcs.host_cr0;
+  // --- Load host state from VMCS (SDM §28.5) ---
+  let host64 : bool = vmcs.exit_controls[9] == 0b1;
+  // CR0: only MP, EM, TS, WP and AM are loaded; ET, CD, NW, the reserved
+  // bits and the bits fixed in VMX operation are not (§28.5.1).
+  let cr0_loaded : qword = 0x000000000005000E;
+  CR0 = (CR0 & ~(cr0_loaded)) | (vmcs.host_cr0 & cr0_loaded);
   CR3 = vmcs.host_cr3;
-  CR4 = vmcs.host_cr4;
-  EFER = vmcs.host_efer;
+  CR4 = vmcs.host_cr4 | VMX_CR4_FIXED0;
+  DR7 = 0x0000000000000400;
+  __wrmsr(0x000001D9, zeros());
+  __wrmsr(0x00000174, zero_extend(vmcs.host_sysenter_cs));
+  __wrmsr(0x00000175, vmcs.host_sysenter_esp);
+  __wrmsr(0x00000176, vmcs.host_sysenter_eip);
+  if vmcs.exit_controls[19] == 0b1 then __wrmsr(0x00000277, vmcs.host_pat);
+  // Without "load IA32_EFER", LMA and LME follow the host address-space
+  // size.
+  if vmcs.exit_controls[21] == 0b1 then EFER = vmcs.host_efer
+  else {
+    EFER[10] = vmcs.exit_controls[9];
+    EFER[8] = vmcs.exit_controls[9]
+  };
 
   v(RSP) = vmcs.host_rsp;
   RIP = vmcs.host_rip;
 
-  // Host segment selectors (SDM §28.5.2)
+  // Segment registers (§28.5.2): the host selectors; flat segments with
+  // base 0 (FS and GS from the host-state area), limit 4 GBytes, DPL 0;
+  // a data segment register with a null selector is unusable.  CS is
+  // 64-bit code for a 64-bit host, 32-bit code otherwise.
   write_segreg(ES, vmcs.host_es_selector);
   write_segreg(CS, vmcs.host_cs_selector);
   write_segreg(SS, vmcs.host_ss_selector);
   write_segreg(DS, vmcs.host_ds_selector);
   write_segreg(FS, vmcs.host_fs_selector);
   write_segreg(GS, vmcs.host_gs_selector);
-  TR = vmcs.host_tr_selector;
-  LDTR = 0x0000;
-  LDTR_valid = false;
-
-  // Host segment bases
-  SegCache[FS].seg_base = vmcs.host_fs_base;
-  SegCache[GS].seg_base = vmcs.host_gs_base;
-  TR_base = vmcs.host_tr_base;
-  TR_type = 0xB;
-
-  // Host GDTR/IDTR
-  GDTR_base = vmcs.host_gdtr_base;
-  IDTR_base = vmcs.host_idtr_base;
-
-  // Host CS/SS/DS/ES get flat segment descriptors (SDM §28.5.2)
-  // "Selector value is loaded. [...] The segment is loaded as a data
-  // segment" with base=0, limit=FFFFFFFF, G=1, D/B=1, P=1, DPL=0.
-  foreach (seg from 0 to 3) {
+  foreach (seg from 0 to 5) {
     SegCache[seg].seg_base = 0x0000000000000000;
     SegCache[seg].seg_limit = 0xFFFFFFFF;
     SegCache[seg].seg_type = 0x3;
     SegCache[seg].seg_s = 0b1;
     SegCache[seg].seg_dpl = 0;
-    SegCache[seg].seg_present = 0b1;
+    SegCache[seg].seg_present = if read_segreg(seg) == 0x0000 then 0b0 else 0b1;
     SegCache[seg].seg_db = 0b1;
     SegCache[seg].seg_g = 0b1;
     SegCache[seg].seg_l = 0b0;
   };
+  SegCache[CS].seg_type = 0xB;
+  SegCache[CS].seg_present = 0b1;
+  SegCache[CS].seg_l = if host64 then 0b1 else 0b0;
+  SegCache[CS].seg_db = if host64 then 0b0 else 0b1;
+  SegCache[FS].seg_base = vmcs.host_fs_base;
+  SegCache[GS].seg_base = vmcs.host_gs_base;
 
-  // CS gets code segment attributes; if host is IA-32e, set L=1
-  SegCache[CS].seg_type = 0xB;  // code, execute/read, accessed
-  if vmcs.host_efer[10] == 0b1 then SegCache[CS].seg_l = 0b1;
+  // TR: a busy 32/64-bit TSS with limit 67H; LDTR unusable; GDTR and
+  // IDTR limits FFFFH.
+  TR = vmcs.host_tr_selector;
+  TR_base = vmcs.host_tr_base;
+  TR_limit = 0x00000067;
+  TR_type = 0xB;
+  LDTR = 0x0000;
+  LDTR_valid = false;
+  GDTR_base = vmcs.host_gdtr_base;
+  GDTR_limit = 0xFFFF;
+  IDTR_base = vmcs.host_idtr_base;
+  IDTR_limit = 0xFFFF;
 
-  // Determine host processor mode from EFER.LMA
-  set_mode(if vmcs.host_efer[10] == 0b1 then LongMode
-           else if vmcs.host_cr0[0] == 0b1 then ProtectedMode
-           else RealMode);
+  // Processor mode from the host address-space size
+  set_mode(if host64 then LongMode else ProtectedMode);
+
+  // No blocking by STI or MOV SS in the host
+  sti_shadow = 0;
+  ss_shadow = 0;
 
   // Host is always CPL 0
   cur_cpl = 0;
@@ -420,13 +682,30 @@ function vm_entry(is_launch) = {
     vm_exit_load_host(0x80000000 | VMEXIT_ENTRY_FAIL_GUEST, zeros());
     return ()
   };
+  // A bad VMCS link pointer reports exit qualification 4 (SDM §27.8).
+  if ~(check_vmentry_link_pointer()) then {
+    vm_exit_load_host(0x80000000 | VMEXIT_ENTRY_FAIL_GUEST, 0x0000000000000004);
+    return ()
+  };
 
-  // --- Load guest control registers ---
+  // --- Load guest control registers and MSRs (SDM §27.3.2.1) ---
   CR0 = vmcs.guest_cr0;
   CR3 = vmcs.guest_cr3;
   CR4 = vmcs.guest_cr4;
-  DR7 = vmcs.guest_dr7;
-  EFER = vmcs.guest_efer;
+  if vmcs.entry_controls[2] == 0b1 then {
+    DR7 = vmcs.guest_dr7;
+    __wrmsr(0x000001D9, vmcs.guest_debugctl)
+  };
+  __wrmsr(0x00000174, zero_extend(vmcs.guest_sysenter_cs));
+  __wrmsr(0x00000175, vmcs.guest_sysenter_esp);
+  __wrmsr(0x00000176, vmcs.guest_sysenter_eip);
+  if vmcs.entry_controls[14] == 0b1 then __wrmsr(0x00000277, vmcs.guest_pat);
+  // Without "load IA32_EFER", LMA and LME follow "IA-32e mode guest"
+  if vmcs.entry_controls[15] == 0b1 then EFER = vmcs.guest_efer
+  else {
+    EFER[10] = vmcs.entry_controls[9];
+    EFER[8] = vmcs.entry_controls[9]
+  };
 
   // --- Load guest RIP, RSP, RFLAGS ---
   RIP = vmcs.guest_rip;
@@ -443,7 +722,7 @@ function vm_entry(is_launch) = {
   SegCache[ES].seg_type = vmcs.guest_es_access[3..0];
   SegCache[ES].seg_s = vmcs.guest_es_access[4];
   SegCache[ES].seg_dpl = unsigned(vmcs.guest_es_access[6..5]);
-  SegCache[ES].seg_present = vmcs.guest_es_access[7];
+  SegCache[ES].seg_present = vmcs.guest_es_access[7] & ~(vmcs.guest_es_access[16]);
   SegCache[ES].seg_db = vmcs.guest_es_access[14];
   SegCache[ES].seg_g = vmcs.guest_es_access[15];
   SegCache[ES].seg_l = vmcs.guest_es_access[13];
@@ -465,7 +744,7 @@ function vm_entry(is_launch) = {
   SegCache[SS].seg_type = vmcs.guest_ss_access[3..0];
   SegCache[SS].seg_s = vmcs.guest_ss_access[4];
   SegCache[SS].seg_dpl = unsigned(vmcs.guest_ss_access[6..5]);
-  SegCache[SS].seg_present = vmcs.guest_ss_access[7];
+  SegCache[SS].seg_present = vmcs.guest_ss_access[7] & ~(vmcs.guest_ss_access[16]);
   SegCache[SS].seg_db = vmcs.guest_ss_access[14];
   SegCache[SS].seg_g = vmcs.guest_ss_access[15];
   SegCache[SS].seg_l = vmcs.guest_ss_access[13];
@@ -476,7 +755,7 @@ function vm_entry(is_launch) = {
   SegCache[DS].seg_type = vmcs.guest_ds_access[3..0];
   SegCache[DS].seg_s = vmcs.guest_ds_access[4];
   SegCache[DS].seg_dpl = unsigned(vmcs.guest_ds_access[6..5]);
-  SegCache[DS].seg_present = vmcs.guest_ds_access[7];
+  SegCache[DS].seg_present = vmcs.guest_ds_access[7] & ~(vmcs.guest_ds_access[16]);
   SegCache[DS].seg_db = vmcs.guest_ds_access[14];
   SegCache[DS].seg_g = vmcs.guest_ds_access[15];
   SegCache[DS].seg_l = vmcs.guest_ds_access[13];
@@ -487,7 +766,7 @@ function vm_entry(is_launch) = {
   SegCache[FS].seg_type = vmcs.guest_fs_access[3..0];
   SegCache[FS].seg_s = vmcs.guest_fs_access[4];
   SegCache[FS].seg_dpl = unsigned(vmcs.guest_fs_access[6..5]);
-  SegCache[FS].seg_present = vmcs.guest_fs_access[7];
+  SegCache[FS].seg_present = vmcs.guest_fs_access[7] & ~(vmcs.guest_fs_access[16]);
   SegCache[FS].seg_db = vmcs.guest_fs_access[14];
   SegCache[FS].seg_g = vmcs.guest_fs_access[15];
   SegCache[FS].seg_l = vmcs.guest_fs_access[13];
@@ -498,7 +777,7 @@ function vm_entry(is_launch) = {
   SegCache[GS].seg_type = vmcs.guest_gs_access[3..0];
   SegCache[GS].seg_s = vmcs.guest_gs_access[4];
   SegCache[GS].seg_dpl = unsigned(vmcs.guest_gs_access[6..5]);
-  SegCache[GS].seg_present = vmcs.guest_gs_access[7];
+  SegCache[GS].seg_present = vmcs.guest_gs_access[7] & ~(vmcs.guest_gs_access[16]);
   SegCache[GS].seg_db = vmcs.guest_gs_access[14];
   SegCache[GS].seg_g = vmcs.guest_gs_access[15];
   SegCache[GS].seg_l = vmcs.guest_gs_access[13];
@@ -531,6 +810,11 @@ function vm_entry(is_launch) = {
   // Virtual-8086 CPL is always 3; selector low bits are address bits.
   cur_cpl = if cur_mode == Virtual8086Mode then 3
             else unsigned(vmcs.guest_cs_selector[1..0]);
+
+  // --- Interruptibility state (SDM §27.3.2.5): blocking by STI or MOV
+  // SS covers the first guest instruction ---
+  sti_shadow = if vmcs.guest_interruptibility[0] == 0b1 then 2 else 0;
+  ss_shadow = if vmcs.guest_interruptibility[1] == 0b1 then 2 else 0;
 
   // --- Activity state ---
   system_state = match vmcs.guest_activity_state {
@@ -582,7 +866,13 @@ function vm_entry(is_launch) = {
       if inj_type == 0b000 | inj_type == 0b010 then EV_ExternalInt
       else if inj_type == 0b100 | inj_type == 0b110 then EV_SoftwareInt
       else EV_Exception;
-    deliver_exception(inj_vec, ec, kind);
+    // Injection bypasses the exception bitmap; a software interrupt or
+    // exception pushes RIP plus the VM-entry instruction length (§27.6.1).
+    next_event_type = Some(inj_type);
+    next_event_injected = true;
+    if inj_type == 0b100 | inj_type == 0b101 | inj_type == 0b110 then
+      sw_return_rip = Some(RIP + zero_extend(vmcs.entry_instr_length));
+    deliver_exception_fuel(64, inj_vec, ec, kind);
     // Clear valid bit after injection
     vmcs.entry_interruption_info = vmcs.entry_interruption_info & 0x7FFFFFFF
   };
@@ -599,7 +889,8 @@ function vm_entry(is_launch) = {
 // =========================================================================
 
 // Encode segment access rights for VMCS save (SDM §24.4.1):
-// Bits 3:0 = type, 4 = S, 6:5 = DPL, 7 = P, 13 = L, 14 = D/B, 15 = G
+// Bits 3:0 = type, 4 = S, 6:5 = DPL, 7 = P, 13 = L, 14 = D/B, 15 = G,
+// 16 = unusable (a data segment register without a usable segment).
 val encode_seg_access : segreg_idx -> dword
 function encode_seg_access(seg) = {
   zero_extend(SegCache[seg].seg_type)
@@ -609,6 +900,7 @@ function encode_seg_access(seg) = {
   | (zero_extend(SegCache[seg].seg_l) << 13)
   | (zero_extend(SegCache[seg].seg_db) << 14)
   | (zero_extend(SegCache[seg].seg_g) << 15)
+  | (if seg != CS & SegCache[seg].seg_present == 0b0 then 0x00010000 else 0x00000000)
 }
 
 // The MSR-store loop of complete_vm_exit, in a function of its own: Lean
@@ -635,13 +927,34 @@ function vm_exit_msr_store() = {
 
 val complete_vm_exit : (dword, qword) -> unit
 function complete_vm_exit(reason, qual) = {
+  // IDT-vectoring information: the event whose delivery the exit
+  // interrupted (SDM §28.2.4), with the instruction length of a software
+  // interrupt or exception.
+  vmcs.idt_vectoring_info = vectoring_info;
+  vmcs.idt_vectoring_errcode = vectoring_err;
+  let vtype = vectoring_info[10..8];
+  if vectoring_info[31] == 0b1 & (vtype == 0b100 | vtype == 0b101 | vtype == 0b110) then
+    vmcs.exit_instr_length = vectoring_len;
+  vectoring_info = zeros();
+  sw_return_rip = None();
   // --- Save guest state to VMCS ---
   vmcs.guest_cr0 = CR0;
   vmcs.guest_cr3 = CR3;
   vmcs.guest_cr4 = CR4;
-  vmcs.guest_dr7 = DR7;
-  vmcs.guest_efer = EFER;
+  // Debug controls, IA32_PAT and IA32_EFER per the "save" VM-exit
+  // controls; the SYSENTER MSRs always (SDM §28.3.1).
+  if vmcs.exit_controls[2] == 0b1 then {
+    vmcs.guest_dr7 = DR7;
+    vmcs.guest_debugctl = __rdmsr(0x000001D9)
+  };
+  if vmcs.exit_controls[18] == 0b1 then vmcs.guest_pat = __rdmsr(0x00000277);
+  if vmcs.exit_controls[20] == 0b1 then vmcs.guest_efer = EFER;
+  vmcs.guest_sysenter_cs = __rdmsr(0x00000174)[31..0];
+  vmcs.guest_sysenter_esp = __rdmsr(0x00000175);
+  vmcs.guest_sysenter_eip = __rdmsr(0x00000176);
 
+  // VMX_MISC[5]: the "IA-32e mode guest" entry control receives EFER.LMA.
+  vmcs.entry_controls[9] = EFER[10];
   vmcs.guest_rip = RIP;
   vmcs.guest_rsp = v(64, RSP);
   vmcs.guest_rflags = read_rflags();
@@ -696,6 +1009,10 @@ function complete_vm_exit(reason, qual) = {
     SysWaitForSIPI => 0x00000003,
     _ => 0x00000000,
   };
+
+  // Save interruptibility state: blocking by STI and by MOV SS
+  vmcs.guest_interruptibility[1..0] =
+    (if ss_shadow != 0 then 0b1 else 0b0) @ (if sti_shadow != 0 then 0b1 else 0b0);
 
   // exit_instr_length is set by the throwing instruction when applicable
 
@@ -955,15 +1272,41 @@ function vmx_exit_if_wbinvd() = {
 }
 
 // RDTSCP exit: secondary_proc_controls bit 3 (SDM §25.3)
+// The secondary processor-based control `n`, which counts as 0 unless the
+// primary control "activate secondary controls" is set.
+val vmx_secondary_on : range(0, 31) -> bool
+function vmx_secondary_on(n) =
+  vmcs.primary_proc_controls[31] == 0b1 & vmcs.secondary_proc_controls[n] == 0b1
+
+// RDTSCP in VMX non-root operation (SDM Vol.3C §26.3, §26.1.3): #UD
+// unless "enable RDTSCP" is set, a VM exit with "RDTSC exiting".
+val vmx_rdtscp_ud : unit -> unit
+function vmx_rdtscp_ud() =
+  if in_vmx_non_root & ~(vmx_secondary_on(3)) then raise_UD()
+
 val vmx_exit_if_rdtscp : unit -> unit
 function vmx_exit_if_rdtscp() = {
-  if in_vmx_non_root then {
-    if vmcs.primary_proc_controls[31] == 0b1 & vmcs.secondary_proc_controls[3] == 0b1 then {
-      vmcs.exit_instr_length = (decode_pos - insn_start)[31..0];
-      throw VMExit(VMEXIT_RDTSCP, 0x0000000000000000)
-    }
+  if in_vmx_non_root & vmcs.primary_proc_controls[12] == 0b1 then {
+    vmcs.exit_instr_length = (decode_pos - insn_start)[31..0];
+    throw VMExit(VMEXIT_RDTSCP, 0x0000000000000000)
   }
 }
+
+// INVPCID in VMX non-root operation: #UD unless "enable INVPCID" is set, a
+// VM exit with "INVLPG exiting".  The exit qualification (the operand's
+// displacement) is not modelled.
+val vmx_invpcid_ud : unit -> unit
+function vmx_invpcid_ud() =
+  if in_vmx_non_root & ~(vmx_secondary_on(12)) then raise_UD()
+
+val vmx_exit_if_invpcid : unit -> unit
+function vmx_exit_if_invpcid() = {
+  if in_vmx_non_root & vmcs.primary_proc_controls[9] == 0b1 then {
+    vmcs.exit_instr_length = (decode_pos - insn_start)[31..0];
+    throw VMExit(VMEXIT_INVPCID, undefined)
+  }
+}
+
 
 // CR access exit: SDM §25.1 bits 15-16 (CR3-load/store exiting)
 // and guest/host masks for CR0/CR4.

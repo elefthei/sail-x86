@@ -68,10 +68,39 @@ start:
 	vmwrite rax, rbx
 	mov eax, 0x2C02          # host IA32_EFER
 	vmwrite rax, rbx
-	mov eax, 0x4012          # VM-entry controls: IA-32e mode guest
-	mov ebx, 0x200
+	mov eax, 0x4000          # pin-based controls: default1
+	mov ebx, 0x16
 	vmwrite rax, rbx
-	mov eax, 0x400C          # VM-exit controls: host address-space size
+	mov eax, 0x4002          # primary controls: default1
+	mov ebx, 0x04006172
+	vmwrite rax, rbx
+	mov eax, 0x4012          # VM-entry controls: default1, IA-32e mode guest
+	mov ebx, 0x13FB
+	vmwrite rax, rbx
+	mov eax, 0x400C          # VM-exit controls: default1, ack, host address-space size
+	mov ebx, 0x3EFFB
+	vmwrite rax, rbx
+	mov ebx, 0x10000         # unusable ES, SS, DS, FS, GS, LDTR
+	mov eax, 0x4814
+	vmwrite rax, rbx
+	mov eax, 0x4818
+	vmwrite rax, rbx
+	mov eax, 0x481A
+	vmwrite rax, rbx
+	mov eax, 0x481C
+	vmwrite rax, rbx
+	mov eax, 0x481E
+	vmwrite rax, rbx
+	mov eax, 0x4820
+	vmwrite rax, rbx
+	mov eax, 0x4802          # guest CS limit (G = 1)
+	mov ebx, -1
+	vmwrite rax, rbx
+	mov eax, 0x4822          # guest TR access rights: busy 64-bit TSS
+	mov ebx, 0x8B
+	vmwrite rax, rbx
+	mov eax, 0x2800          # VMCS link pointer
+	mov rbx, -1
 	vmwrite rax, rbx
 	mov eax, 0x6820          # guest RFLAGS
 	mov ebx, 0x2
@@ -91,7 +120,7 @@ start:
 	lea rbx, [rip + host]
 	vmwrite rax, rbx
 	mov eax, 0x4002
-	mov ebx, 0x80000000
+	mov ebx, 0x84006172
 	vmwrite rax, rbx
 	mov eax, 0x401E
 	mov ebx, 0x2002

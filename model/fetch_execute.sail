@@ -13,7 +13,11 @@
 // fault, with that RIP.
 val raise_debug_exception : (qword, bits(4)) -> unit
 function raise_debug_exception(status, open_bps) = {
-  DR6 = (DR6 & 0xFFFFFFFFFFFFFFF0) | status | zero_extend((undefined : bits(4)) & open_bps);
+  let reported : qword = status | zero_extend((undefined : bits(4)) & open_bps);
+  db_prev_dr6 = DR6;
+  db_prev_dr7 = DR7;
+  db_exit_qual = reported;
+  DR6 = (DR6 & 0xFFFFFFFFFFFFFFF0) | reported;
   if system_mode then {
     try {
       deliver_exception(EXN_DB, 0x00000000, EV_Exception)
@@ -141,6 +145,7 @@ function step() = {
   if system_state == SysWaitForSIPI then return ();
   fault_pending = false;
   event_delivered = false;
+  vectoring_info = zeros();
   locked_insn = false;
   rep_trap_rf = false;
   vmx_tpr_below_pending = false;
@@ -164,18 +169,31 @@ function step() = {
   // in the instruction following STI or MOV SS/POP SS (SDM Vol.3A
   // §7.8.1 and §7.8.3).
   if system_mode & IF_flag == 0b1 & ss_shadow == 0 & sti_shadow == 0 then {
+    // VMX interrupt-window exiting (SDM Vol.3C §26.7.5): a VM exit at the
+    // first instruction boundary where external interrupts are not
+    // blocked, before any interrupt is recognized.
+    if in_vmx_non_root & vmcs.primary_proc_controls[2] == 0b1 then {
+      vmcs.exit_instr_length = 0x00000000;
+      complete_vm_exit(VMEXIT_INTERRUPT_WINDOW, zeros());
+      return ()
+    };
     let irq_vec = __check_pending_irq();
     if 0 <= irq_vec & irq_vec <= 255 then {
       let vec : exception_vector = irq_vec;
       // VMX: external interrupt exit (pin_based_controls bit 0)
       if in_vmx_non_root & vmcs.pin_based_controls[0] == 0b1 then {
         vmcs.exit_instr_length = 0x00000000;
-        // NMI exit (pin_based_controls bit 3) — vector 2
+        // NMI exit (pin_based_controls bit 3) — vector 2, type 2 (NMI)
         if vec == 2 & vmcs.pin_based_controls[3] == 0b1 then {
-          complete_vm_exit(VMEXIT_EXCEPTION_NMI, 0x0000000000000202);
+          vmcs.exit_interruption_info = 0x80000202;
+          complete_vm_exit(VMEXIT_EXCEPTION_NMI, zeros());
           return ()
         };
-        complete_vm_exit(VMEXIT_EXTERNAL_INT, zero_extend(to_bits(32, vec)));
+        // "Acknowledge interrupt on exit" is always 1 (the platform has
+        // acknowledged the interrupt): the vector is reported in the
+        // VM-exit interruption information, type 0 (SDM Vol.3C §28.2.2).
+        vmcs.exit_interruption_info = 0x80000000 | to_bits(32, vec);
+        complete_vm_exit(VMEXIT_EXTERNAL_INT, zeros());
         return ()
       };
       deliver_external_int(vec);
