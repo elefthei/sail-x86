@@ -528,7 +528,7 @@ function vm_exit_msr_load() = {
     let msr_idx : dword = phys_read(entry_addr);
     let msr_val : qword = phys_read(entry_addr + 8);
     match msr_idx {
-      0xC0000080 => EFER = msr_val,
+      0xC0000080 => { EFER = msr_val; __tlb_flush() },
       0xC0000100 => SegCache[FS].seg_base = msr_val,
       0xC0000101 => SegCache[GS].seg_base = msr_val,
       0xC0000102 => KERNEL_GS_BASE = msr_val,
@@ -553,6 +553,7 @@ function vm_exit_load_host(reason, qual) = {
   let cr0_loaded : qword = 0x000000000005000E;
   CR0 = (CR0 & ~(cr0_loaded)) | (vmcs.host_cr0 & cr0_loaded);
   CR3 = vmcs.host_cr3;
+  __tlb_flush();
   CR4 = vmcs.host_cr4 | VMX_CR4_FIXED0;
   DR7 = 0x0000000000000400;
   __wrmsr(0x000001D9, zeros());
@@ -691,6 +692,7 @@ function vm_entry(is_launch) = {
   // --- Load guest control registers and MSRs (SDM §27.3.2.1) ---
   CR0 = vmcs.guest_cr0;
   CR3 = vmcs.guest_cr3;
+  __tlb_flush();
   CR4 = vmcs.guest_cr4;
   if vmcs.entry_controls[2] == 0b1 then {
     DR7 = vmcs.guest_dr7;
@@ -832,7 +834,7 @@ function vm_entry(is_launch) = {
       let msr_idx : dword = phys_read(entry_addr);
       let msr_val : qword = phys_read(entry_addr + 8);
       match msr_idx {
-        0xC0000080 => EFER = msr_val,
+        0xC0000080 => { EFER = msr_val; __tlb_flush() },
         0xC0000100 => SegCache[FS].seg_base = msr_val,
         0xC0000101 => SegCache[GS].seg_base = msr_val,
         0xC0000102 => KERNEL_GS_BASE = msr_val,

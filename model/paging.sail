@@ -458,21 +458,35 @@ function pt_walk_pae(linear, access) = {
 // Top-level address translation.
 // Dispatches to the appropriate paging mode based on CR0.PG, EFER.LMA,
 // and CR4.PAE (SDM Vol.3A §4.1.1).
+// Software-TLB key: the access kind and whether it is a user-mode access.
+// The checks also depend on CR0.WP and EFER.NXE; writes to those flush.
+val tlb_key : PTAccess -> bits(4)
+function tlb_key(access) = {
+  let kind : bits(2) = match access {
+    PT_Read => 0b00,
+    PT_Write => 0b01,
+    PT_Execute => 0b10,
+    _ => 0b11,
+  };
+  let user : bits(1) = if cur_cpl == 3 & access != PT_Implicit then 0b1 else 0b0;
+  0b0 @ user @ kind
+}
+
 val translate_addr : (qword, PTAccess) -> qword
 function translate_addr(linear, access) = {
   if CR0[31] == 0b0 then {
     linear  // Paging disabled: linear = physical
   } else if EFER[10] == 0b1 then {
     // IA-32e mode (long mode): 4-level or 5-level paging
-    let is_write = (access == PT_Write | access == PT_ImplicitWrite);
-    match (if access == PT_ImplicitWrite then None() else __tlb_lookup(linear, is_write)) {
+    let key = tlb_key(access);
+    match (if access == PT_ImplicitWrite then None() else __tlb_lookup(linear, key)) {
       Some(paddr) => paddr,
       None() => {
         let table_base : qword = CR3 & 0x000FFFFFFFFFF000;
         let start_level : range(0, 4) =
           if CR4[12] == 0b1 then 4 else 3;
         let paddr = pt_walk(linear, access, table_base, start_level);
-        if access != PT_ImplicitWrite then __tlb_insert(linear, paddr, is_write);
+        if access != PT_ImplicitWrite then __tlb_insert(linear, paddr, key);
         paddr
       },
     }

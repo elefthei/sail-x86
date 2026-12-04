@@ -820,6 +820,43 @@ static void setup_guest_vmcs(x86::Model &model, const u8 *guest_code_bytes, size
 }
 
 // =========================================================================
+// Test: VM entry and VM exit without VPID flush the TLB
+// =========================================================================
+TEST(vm_entry_exit_flush_tlb) {
+  x86::Model model;
+  init_vmx_model(model);
+  // The guest maps linear 0x600000 to physical 0x400000.
+  static constexpr u64 G_PML4 = 0x209000, G_PDPT = 0x20A000, G_PD = 0x20B000;
+  model.phys_mem.write64(G_PML4, G_PDPT | 0x03);
+  model.phys_mem.write64(G_PDPT, G_PD | 0x03);
+  for (u64 j = 0; j < 4; j++)
+    model.phys_mem.write64(G_PD + j * 8, (j << 21) | 0x83);
+  model.phys_mem.write64(G_PD + 3 * 8, 0x400000 | 0x83);
+  model.phys_mem.write64(0x600010, 0x1111);
+  model.phys_mem.write64(0x400010, 0x2222);
+
+  u8 guest_code[] = { 0x48, 0x8B, 0x1C, 0x25, 0x10, 0x00, 0x60, 0x00,  // mov rbx, [0x600010]
+                      0x0F, 0xA2 };                                    // cpuid
+  setup_guest_vmcs(model, guest_code, sizeof(guest_code));
+  model.zvmcs.zguest_cr3 = G_PML4;
+  // The host reads the address before VMLAUNCH and after the exit.
+  u8 code[] = { 0x48, 0x8B, 0x0C, 0x25, 0x10, 0x00, 0x60, 0x00,  // mov rcx, [0x600010]
+                0x0F, 0x01, 0xC2,                                  // vmlaunch
+                0xF4 };
+  model.zvmcs.zhost_rip = CODE_ADDR + 11;
+  model.zsystem_state = x86::zSysRunning;
+  run_code(model, CODE_ADDR, code, sizeof(code));
+  ASSERT_EQ(model.zvmcs.zexit_reason, 0x0AU);
+  ASSERT_EQ(model.zGPR.data[1], 0x1111UL);
+  ASSERT_EQ(model.zGPR.data[3], 0x2222UL);
+  model.zsystem_state = x86::zSysRunning;
+  u8 after[] = { 0x48, 0x8B, 0x0C, 0x25, 0x10, 0x00, 0x60, 0x00, 0xF4 };
+  run_code(model, CODE_ADDR, after, sizeof(after));
+  ASSERT_EQ(model.zGPR.data[1], 0x1111UL);
+  model.model_fini();
+}
+
+// =========================================================================
 // Test: RDMSR 0x480 returns VMX_BASIC value
 // =========================================================================
 TEST(msr_vmx_basic) {
@@ -1525,6 +1562,7 @@ int main() {
   run_test_interrupt_window_exit();
   run_test_cr0_guest_host_mask();
   run_test_vmcs_active_slots();
+  run_test_vm_entry_exit_flush_tlb();
   run_test_vm86_guest_entry_and_exit();
   run_test_vm86_guest_segment_checks();
   run_test_vmread_vmwrite_32bit();

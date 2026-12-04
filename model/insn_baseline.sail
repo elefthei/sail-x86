@@ -1480,6 +1480,7 @@ function dispatch_2byte_gpr(op, pfx) = {
           if cur_mode == LongMode & cr_val[31] == 0b0 then raise_GP0();
           vmx_cr_fixed_check(0, cr_val);
           CR0 = cr_val;
+          __tlb_flush();
           // EFER.LMA = EFER.LME & CR0.PG (SDM Vol.3 §4.1.1)
           let lme = EFER[8];
           let pg  = cr_val[31];
@@ -1510,7 +1511,8 @@ function dispatch_2byte_gpr(op, pfx) = {
           // SDM: #GP(0) if changing CR4.LA57 (bit 12) while paging is enabled
           if CR0[31] == 0b1 & cr_val[12] != CR4[12] then raise_GP0();
           vmx_cr_fixed_check(4, cr_val);
-          CR4 = cr_val
+          CR4 = cr_val;
+          __tlb_flush()
         },
         8 => {
           // SDM Vol.2B MOV to CR: #GP(0) on setting a reserved bit in CR8;
@@ -1593,7 +1595,8 @@ function dispatch_2byte_gpr(op, pfx) = {
 
       // Handle EFER specially since it has a Sail register
       if ecx == 0xC0000080 then {
-        EFER = msr_val
+        EFER = msr_val;
+        __tlb_flush()
       } else if ecx == 0x0000003A then {
         // IA32_FEATURE_CONTROL: #GP(0) if lock bit (bit 0) is already set
         if ia32_feature_control[0] == 0b1 then raise_GP0();

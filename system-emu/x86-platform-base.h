@@ -212,13 +212,13 @@ public:
   }
 
   // Software TLB: 1024-entry direct-mapped, indexed by VPN[9:0].
-  // Each entry caches a 4KB page translation.
+  // Each entry caches a 4KB page translation, valid for the access keys
+  // (tlb_key in paging.sail) whose permission check it passed.
   static constexpr int TLB_SIZE = 1024;
   struct TLBEntry {
     u64 vpn;       // Virtual page number (addr >> 12)
     u64 ppn;       // Physical page number (paddr >> 12)
-    bool valid;
-    bool writable; // Can satisfy write accesses
+    u16 keys;      // Bit k set: checked for access key k; 0 = invalid
   };
   TLBEntry tlb[TLB_SIZE] = {};
 };

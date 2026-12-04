@@ -278,6 +278,66 @@ TEST(write_protect) {
   model.model_fini();
 }
 
+// =========================================================================
+// The software TLB must not let a cached translation bypass a permission
+// check: user access to a supervisor page, execution from an XD page, and
+// a supervisor write to a read-only page after setting CR0.WP.
+// =========================================================================
+TEST(tlb_keeps_access_rights) {
+  for (int which = 0; which < 3; which++) {
+    x86::Model model;
+    init_model(model);
+    u64 pml4_addr = 0x10000;
+    model.zCR3 = pml4_addr;
+    u64 alloc = setup_4kb_pages(model.phys_mem, pml4_addr, 0x20000,
+                                0x100000, 0x100000, 0x07);
+    u64 pdpt_addr = model.phys_mem.read64(pml4_addr) & ~0xFFFULL;
+    u64 pd_addr = model.phys_mem.read64(pdpt_addr) & ~0xFFFULL;
+    model.phys_mem.write64(pml4_addr, pdpt_addr | 0x07);
+    model.phys_mem.write64(pdpt_addr, pd_addr | 0x07);
+    model.phys_mem.write64(pd_addr, model.phys_mem.read64(pd_addr) | 0x04);
+    u64 pt_for_data = alloc;
+    model.phys_mem.write64(pd_addr + 1 * 8, pt_for_data | 0x07);
+    u64 data_flags = which == 0 ? 0x03                       // supervisor
+                   : which == 1 ? 0x03 | (1ULL << 63)        // XD
+                   : 0x01;                                   // read-only
+    model.phys_mem.write64(pt_for_data + ((0x300000 >> 12) & 0x1FF) * 8,
+                           0x300000 | data_flags);
+    model.phys_mem.write8(0x300000, 0xF4);
+    if (which == 2) model.zCR0 &= ~(1ULL << 16);  // WP = 0
+
+    // CPL 0: access the page, so its translation may be cached.
+    model.zGPR.data[7] = 0x300000;
+    u8 warm[] = { 0x48, 0x8B, 0x07,                          // mov rax, [rdi]
+                  0x48, 0xC7, 0x07, 0xF4, 0x00, 0x00, 0x00,  // mov qword [rdi], 0xF4
+                  0xF4 };
+    u8 *warm_end = which == 2 ? warm + sizeof(warm) : warm + 3;
+    std::vector<u8> warm_code(warm, warm_end);
+    if (which != 2) warm_code.push_back(0xF4);
+    ASSERT_EQ(run_code(model, 0x100000, warm_code.data(), warm_code.size()), RUN_HALTED);
+    model.zsystem_state = x86::zSysRunning;
+
+    std::vector<u8> code;
+    switch (which) {
+    case 0:  // user read
+      model.zcur_cpl = 3;
+      code = { 0x48, 0x8B, 0x07, 0xF4 };
+      break;
+    case 1:  // jump to the XD page
+      code = { 0xFF, 0xE7 };
+      break;
+    case 2:  // set CR0.WP, then write
+      model.zGPR.data[0] = model.zCR0 | (1ULL << 16);
+      code = { 0x0F, 0x22, 0xC0, 0x48, 0xC7, 0x07, 0x42, 0x00, 0x00, 0x00, 0xF4 };
+      break;
+    }
+    ASSERT_EQ(run_code(model, 0x100000, code.data(), code.size()), RUN_FAULTED);
+    ASSERT_EQ(which * 0x100 + (u64)model.zfault_vector, which * 0x100 + 14UL);
+    ASSERT_EQ((u64)model.zCR2, 0x300000UL);
+    model.model_fini();
+  }
+}
+
 TEST(huge_page_1gb) {
   // Test 1GB huge pages (PS=1 at PDPT level)
   x86::Model model;
@@ -875,6 +935,7 @@ int main() {
   run_test_page_fault_not_present();
   run_test_accessed_dirty_bits();
   run_test_write_protect();
+  run_test_tlb_keeps_access_rights();
   run_test_huge_page_1gb();
   run_test_store_through_paging();
   run_test_cross_page_instruction_fetch_fault();

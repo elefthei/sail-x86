@@ -165,6 +165,7 @@ function deliver_smi() = {
   // CR0: clear PE (0), EM (2), TS (3), PG (31)
   // SDM Table 34-4: "PE, EM, TS, and PG flags in CR0 are cleared"
   CR0 = CR0 & ~(0x000000008000000B : qword);
+  __tlb_flush();
 
   // CR4: cleared to zero
   CR4 = 0x0000000000000000;
@@ -244,6 +245,7 @@ function exec_rsm() = {
   // Restore control registers
   CR0 = smram_load64(0x7FF8);
   CR3 = smram_load64(0x7FF0);
+  __tlb_flush();
   EFER = smram_load64(0x7FE0);
   CR4 = smram_load64(0x7E40);
 
