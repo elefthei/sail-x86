@@ -338,6 +338,44 @@ TEST(tlb_keeps_access_rights) {
   }
 }
 
+// =========================================================================
+// Access rights combine over all levels: a supervisor-only or XD
+// page-directory entry restricts the user, executable page below it.
+// =========================================================================
+TEST(rights_combine_across_levels) {
+  for (int which = 0; which < 2; which++) {
+    x86::Model model;
+    init_model(model);
+    u64 pml4_addr = 0x10000;
+    model.zCR3 = pml4_addr;
+    u64 alloc = setup_4kb_pages(model.phys_mem, pml4_addr, 0x20000,
+                                0x100000, 0x100000, 0x07);
+    u64 pdpt_addr = model.phys_mem.read64(pml4_addr) & ~0xFFFULL;
+    u64 pd_addr = model.phys_mem.read64(pdpt_addr) & ~0xFFFULL;
+    model.phys_mem.write64(pml4_addr, pdpt_addr | 0x07);
+    model.phys_mem.write64(pdpt_addr, pd_addr | 0x07);
+    model.phys_mem.write64(pd_addr, model.phys_mem.read64(pd_addr) | 0x04);
+    u64 pt_for_data = alloc;
+    u64 pde_flags = which == 0 ? 0x03 : 0x07 | (1ULL << 63);
+    model.phys_mem.write64(pd_addr + 1 * 8, pt_for_data | pde_flags);
+    model.phys_mem.write64(pt_for_data + ((0x300000 >> 12) & 0x1FF) * 8,
+                           0x300000 | 0x07);
+    model.phys_mem.write8(0x300000, 0xF4);
+    model.zGPR.data[7] = 0x300000;
+    std::vector<u8> code;
+    if (which == 0) {
+      model.zcur_cpl = 3;
+      code = { 0x48, 0x8B, 0x07, 0xF4 };  // mov rax, [rdi]
+    } else {
+      code = { 0xFF, 0xE7 };              // jmp rdi
+    }
+    ASSERT_EQ(run_code(model, 0x100000, code.data(), code.size()), RUN_FAULTED);
+    ASSERT_EQ(which * 0x100 + (u64)model.zfault_vector, which * 0x100 + 14UL);
+    ASSERT_EQ((u64)model.zCR2, 0x300000UL);
+    model.model_fini();
+  }
+}
+
 TEST(huge_page_1gb) {
   // Test 1GB huge pages (PS=1 at PDPT level)
   x86::Model model;
@@ -936,6 +974,7 @@ int main() {
   run_test_accessed_dirty_bits();
   run_test_write_protect();
   run_test_tlb_keeps_access_rights();
+  run_test_rights_combine_across_levels();
   run_test_huge_page_1gb();
   run_test_store_through_paging();
   run_test_cross_page_instruction_fetch_fault();

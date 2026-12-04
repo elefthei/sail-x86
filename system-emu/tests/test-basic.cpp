@@ -31,8 +31,8 @@ static void init_model(x86::Model &model, u64 ram_size = 4 * 1024 * 1024) {
 
   // Set up identity-mapped page tables using 2MB pages
   // PML4 at 0x1000, PDPT at 0x2000, PD at 0x3000
-  model.phys_mem.write64(0x1000, 0x2000 | 0x03);  // PML4[0] -> PDPT
-  model.phys_mem.write64(0x2000, 0x3000 | 0x03);  // PDPT[0] -> PD
+  model.phys_mem.write64(0x1000, 0x2000 | 0x07);  // PML4[0] -> PDPT (user: the leaves decide)
+  model.phys_mem.write64(0x2000, 0x3000 | 0x07);  // PDPT[0] -> PD
   for (u64 j = 0; j < 512; j++) {
     u64 phys = j << 21;
     if (phys >= ram_size) break;

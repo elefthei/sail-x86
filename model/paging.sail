@@ -228,6 +228,17 @@ function ad_bits_to_set(pte, access) = {
   set
 }
 
+// Combine the access-rights bits of a paging-structure entry into those
+// accumulated over the higher levels: an access needs R/W and U/S set at
+// every level, and XD set at any level disables execution (SDM Vol.3A
+// §4.6.1).  Only bits 1, 2 and 63 of the result are meaningful.
+val combine_rights : (qword, qword) -> qword
+function combine_rights(rights, pte) =
+  (rights & (pte | 0xFFFFFFFFFFFFFFF9)) | (pte & 0x8000000000000000)
+
+// Rights before the first level: everything allowed.
+let all_rights : qword = 0x0000000000000006
+
 // Update Accessed and Dirty bits in the PTE if needed.
 val update_accessed_dirty : (qword, qword, PTAccess) -> unit
 function update_accessed_dirty(pte_addr, pte, access) = {
@@ -252,8 +263,9 @@ function page_fault(linear, err) = {
 //
 // The `level` parameter counts down:
 //   4=PML5 (5-level only), 3=PML4, 2=PDPT, 1=PD, 0=PT.
-val pt_walk : (qword, PTAccess, qword, range(0, 4)) -> qword
-function pt_walk(linear, access, table_base, level) = {
+// `rights` holds the access rights combined over the higher levels.
+val pt_walk : (qword, PTAccess, qword, range(0, 4), qword) -> qword
+function pt_walk(linear, access, table_base, level, rights) = {
   // 1. Compute index: 9 bits per level
   //    PML5: bits[56:48], PML4: bits[47:39], PDPT: bits[38:30],
   //    PD: bits[29:21], PT: bits[20:12]
@@ -287,8 +299,8 @@ function pt_walk(linear, access, table_base, level) = {
     else false;
 
   if is_leaf then {
-    // 6. Permission check
-    if ~(check_pte_permissions(pte, access)) then {
+    // 6. Permission check, on the rights of all levels
+    if ~(check_pte_permissions(combine_rights(rights, pte), access)) then {
       page_fault(linear, mk_pf_error(access, true, false))
     };
 
@@ -310,13 +322,13 @@ function pt_walk(linear, access, table_base, level) = {
     let next_base : qword = pte & 0x000FFFFFFFFFF000;
     // Update Accessed bit on non-leaf entries too
     if pte[5] == 0b0 then phys_set_bits_locked(acc_ttw, pte_addr, 0x0000000000000020);
-    pt_walk(linear, access, next_base, level - 1)
+    pt_walk(linear, access, next_base, level - 1, combine_rights(rights, pte))
   } else {
     // level 0 non-leaf = impossible (always leaf)
     page_fault(linear, mk_pf_error(access, true, true))
   }
 }
-termination_measure pt_walk(_, _, _, level) = level
+termination_measure pt_walk(_, _, _, level, _) = level
 
 // =========================================================================
 // 32-bit non-PAE paging (SDM Vol.3A §4.3)
@@ -421,13 +433,11 @@ function pt_walk_pae(linear, access) = {
     page_fault(linear, mk_pf_error(access, false, false))
   };
 
-  // Permission checks
-  if ~(check_pte_permissions(pde, access)) then {
-    page_fault(linear, mk_pf_error(access, true, false))
-  };
-
   // 2MB page (PDE.PS=1)
   if pde[7] == 0b1 then {
+    if ~(check_pte_permissions(pde, access)) then {
+      page_fault(linear, mk_pf_error(access, true, false))
+    };
     update_accessed_dirty(pde_addr, pde, access);
     let ppn : qword = pde & 0x000FFFFFFFE00000;
     ppn | zero_extend(linear[20..0])
@@ -442,7 +452,8 @@ function pt_walk_pae(linear, access) = {
       page_fault(linear, mk_pf_error(access, false, false))
     };
 
-    if ~(check_pte_permissions(pte, access)) then {
+    // The PDE's rights restrict the page as well (SDM Vol.3A §4.6.1).
+    if ~(check_pte_permissions(combine_rights(combine_rights(all_rights, pde), pte), access)) then {
       page_fault(linear, mk_pf_error(access, true, false))
     };
 
@@ -455,9 +466,6 @@ function pt_walk_pae(linear, access) = {
   }
 }
 
-// Top-level address translation.
-// Dispatches to the appropriate paging mode based on CR0.PG, EFER.LMA,
-// and CR4.PAE (SDM Vol.3A §4.1.1).
 // Software-TLB key: the access kind and whether it is a user-mode access.
 // The checks also depend on CR0.WP and EFER.NXE; writes to those flush.
 val tlb_key : PTAccess -> bits(4)
@@ -472,6 +480,9 @@ function tlb_key(access) = {
   0b0 @ user @ kind
 }
 
+// Top-level address translation.
+// Dispatches to the appropriate paging mode based on CR0.PG, EFER.LMA,
+// and CR4.PAE (SDM Vol.3A §4.1.1).
 val translate_addr : (qword, PTAccess) -> qword
 function translate_addr(linear, access) = {
   if CR0[31] == 0b0 then {
@@ -485,7 +496,7 @@ function translate_addr(linear, access) = {
         let table_base : qword = CR3 & 0x000FFFFFFFFFF000;
         let start_level : range(0, 4) =
           if CR4[12] == 0b1 then 4 else 3;
-        let paddr = pt_walk(linear, access, table_base, start_level);
+        let paddr = pt_walk(linear, access, table_base, start_level, all_rights);
         if access != PT_ImplicitWrite then __tlb_insert(linear, paddr, key);
         paddr
       },
